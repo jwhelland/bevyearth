@@ -13,8 +13,8 @@ debug_scene_camera = []
 
 [dependencies]
 anyhow = "1"
-bevy = { version = "0.20.0", features = ["bevy_feathers", "bevy_ui_widgets"] }
-bevy_camera_controller = { version = "0.20.0", features = ["pan_orbit_camera"] }
+bevy = { version = "0.20.1", features = ["bevy_feathers", "bevy_ui_widgets"] }
+bevy_camera_controller = { version = "0.20.1", features = ["pan_orbit_camera"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 directories = "6"
 # Async HTTP + TLS
