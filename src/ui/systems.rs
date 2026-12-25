@@ -319,6 +319,11 @@ struct TooltipToggle {
     bubble: Entity,
 }
 
+enum TooltipPlacement {
+    Above,
+    Below,
+}
+
 #[derive(Component, Clone, Copy)]
 #[allow(dead_code)]
 enum CheckboxBinding {
@@ -2108,7 +2113,7 @@ fn setup_ui(
         );
         spawn_pill_chip(
             parent,
-            "TLE Fetcher: --",
+            "GP Fetcher: --",
             LabelStyle::normal(11.0),
             FetchStatusText,
         );
@@ -2296,14 +2301,24 @@ fn spawn_tooltip_bubble(parent: &mut ChildSpawnerCommands, text: &str) -> Entity
         .id()
 }
 
-fn spawn_tooltip_bubble_absolute(parent: &mut ChildSpawnerCommands, text: &str) -> Entity {
+fn spawn_tooltip_bubble_absolute(
+    parent: &mut ChildSpawnerCommands,
+    text: &str,
+    placement: TooltipPlacement,
+) -> Entity {
+    let offset = Val::Px(TOOLTIP_ICON_SIZE_PX + 4.0);
+    let (top, bottom) = match placement {
+        TooltipPlacement::Above => (Val::Auto, offset),
+        TooltipPlacement::Below => (offset, Val::Auto),
+    };
     parent
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
-                left: Val::Px(0.0),
-                top: Val::Px(18.0),
-                max_width: Val::Px(TOOLTIP_MAX_WIDTH_PX),
+                top,
+                bottom,
+                width: Val::Px(TOOLTIP_MAX_WIDTH_PX),
+                max_width: Val::Vw(80.0),
                 padding: UiRect::all(Val::Px(8.0)),
                 border_radius: BorderRadius::all(Val::Px(6.0)),
                 display: Display::None,
@@ -2330,7 +2345,11 @@ fn spawn_tooltip_bubble_absolute(parent: &mut ChildSpawnerCommands, text: &str) 
         .id()
 }
 
-fn spawn_info_icon_with_tooltip(parent: &mut ChildSpawnerCommands, tooltip: &str) {
+fn spawn_info_icon_with_tooltip(
+    parent: &mut ChildSpawnerCommands,
+    tooltip: &str,
+    placement: TooltipPlacement,
+) {
     let mut icon_entity = Entity::PLACEHOLDER;
     let container = parent
         .spawn((
@@ -2338,6 +2357,7 @@ fn spawn_info_icon_with_tooltip(parent: &mut ChildSpawnerCommands, tooltip: &str
                 position_type: PositionType::Relative,
                 width: Val::Px(TOOLTIP_ICON_SIZE_PX),
                 height: Val::Px(TOOLTIP_ICON_SIZE_PX),
+                justify_content: JustifyContent::Center,
                 ..default()
             },
             Pickable::IGNORE,
@@ -2378,7 +2398,7 @@ fn spawn_info_icon_with_tooltip(parent: &mut ChildSpawnerCommands, tooltip: &str
                 })
                 .id();
 
-            let bubble = spawn_tooltip_bubble_absolute(container, tooltip);
+            let bubble = spawn_tooltip_bubble_absolute(container, tooltip, placement);
             container
                 .commands()
                 .entity(icon_entity)
@@ -2654,6 +2674,7 @@ fn spawn_top_speed_row(parent: &mut ChildSpawnerCommands, time_scale: f32) {
                     spawn_info_icon_with_tooltip(
                         row,
                         "Jumps the simulation clock to the current UTC time.",
+                        TooltipPlacement::Below,
                     );
                 });
         });
@@ -2708,6 +2729,7 @@ fn spawn_focus_toggle_row(parent: &mut ChildSpawnerCommands) {
             spawn_info_icon_with_tooltip(
                 row,
                 "Focus Moon/Earth. Zoom/orbit stay centered on the active target.",
+                TooltipPlacement::Above,
             );
         });
 }
@@ -3338,9 +3360,9 @@ fn update_status_texts(
     }
     for mut text in &mut texts.p1() {
         text.0 = if fetch.is_some() {
-            "TLE Fetcher: Active".to_string()
+            "GP Fetcher: Active".to_string()
         } else {
-            "TLE Fetcher: Inactive".to_string()
+            "GP Fetcher: Inactive".to_string()
         };
     }
     for mut text in &mut texts.p2() {
@@ -3958,7 +3980,9 @@ fn process_pending_add(
     right_ui.pending_add = false;
 
     let input = right_ui.input.trim();
-    let norad = if let Ok(value) = input.parse::<u32>() {
+    let norad = if let Ok(value) = input.parse::<u32>()
+        && (1..=999_999_999).contains(&value)
+    {
         value
     } else {
         right_ui.error = Some("Invalid NORAD ID".to_string());
@@ -5282,6 +5306,30 @@ fn sync_ui_display_visibility(
 #[cfg(test)]
 mod migration_tests {
     use super::*;
+
+    #[test]
+    fn focus_tooltip_opens_above_the_bottom_bar_icon() {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            AssetPlugin::default(),
+            bevy::scene::ScenePlugin,
+        ))
+        .init_asset::<Font>()
+        .add_systems(Startup, |mut commands: Commands| {
+            commands
+                .spawn(Node::default())
+                .with_children(spawn_focus_toggle_row);
+        });
+        app.update();
+
+        let world = app.world_mut();
+        let toggle = world.query::<&TooltipToggle>().single(world).unwrap();
+        let bubble = world.get::<Node>(toggle.bubble).unwrap();
+        assert_eq!(bubble.position_type, PositionType::Absolute);
+        assert_eq!(bubble.top, Val::Auto);
+        assert!(matches!(bubble.bottom, Val::Px(offset) if offset >= TOOLTIP_ICON_SIZE_PX));
+    }
 
     #[test]
     fn display_visibility_tracks_app_sections_without_overriding_widgets() {

@@ -5,7 +5,6 @@ use crate::satellite::components::{
     SatelliteGroupUrl, SatelliteName, TleComponent,
 };
 use crate::satellite::resources::{ColorHueCounter, GroupRegistry, NoradIndex};
-use crate::tle::parser::parse_tle_epoch_to_utc;
 use crate::tle::types::{FetchChannels, FetchResultMsg, TleData};
 use crate::ui::state::RightPanelUI;
 use bevy::prelude::*;
@@ -33,23 +32,23 @@ pub fn process_fetch_results_system(
         match msg {
             FetchResultMsg::Success {
                 norad,
-                name,
-                line1,
-                line2,
-                epoch_utc,
+                elements,
                 group,
+                warning,
             } => {
-                let name_val = name.or_else(|| Some(format!("NORAD {norad}")));
-                let epoch = parse_tle_epoch_to_utc(&line1).unwrap_or(epoch_utc);
-                let tle_data = TleData { epoch_utc: epoch };
+                let name_val = elements
+                    .object_name
+                    .clone()
+                    .or_else(|| Some(format!("NORAD {norad}")));
+                let tle_data = TleData {
+                    epoch_utc: elements.datetime.and_utc(),
+                };
+                if let Some(warning) = warning {
+                    right_ui.error = Some(warning);
+                }
 
                 // Build SGP4 model
-                let sgp4_result =
-                    sgp4::Elements::from_tle(name_val.clone(), line1.as_bytes(), line2.as_bytes())
-                        .map_err(|e| e.to_string())
-                        .and_then(|elements| {
-                            sgp4::Constants::from_elements(&elements).map_err(|e| e.to_string())
-                        });
+                let sgp4_result = sgp4::Constants::from_elements(&elements);
 
                 if let Some(&entity) = norad_index.map.get(&norad) {
                     // ── Update existing entity ──
@@ -118,6 +117,7 @@ pub fn process_fetch_results_system(
             }
             FetchResultMsg::Failure { norad, error } => {
                 eprintln!("[TLE DISPATCH] received FAILURE for norad={norad}: {error}");
+                right_ui.error = Some(format!("Satellite fetch failed: {error}"));
                 if let Some(&entity) = norad_index.map.get(&norad) {
                     commands
                         .entity(entity)
@@ -128,9 +128,16 @@ pub fn process_fetch_results_system(
                     eprintln!("[TLE DISPATCH] failure for unknown norad={norad} (not in index)");
                 }
             }
-            FetchResultMsg::GroupDone { group, count } => {
+            FetchResultMsg::GroupDone {
+                group,
+                count,
+                warning,
+            } => {
                 println!("[TLE DISPATCH] group={group} done, {count} satellites loaded");
                 right_ui.group_loading = false;
+                if let Some(warning) = warning {
+                    right_ui.error = Some(warning);
+                }
             }
             FetchResultMsg::GroupFailure { group, error } => {
                 eprintln!("[TLE DISPATCH] group={group} failed: {error}");
@@ -161,5 +168,64 @@ fn resolve_color(
         let color = Color::hsl(color_hue.next_hue, 0.8, 0.5);
         color_hue.next_hue = (color_hue.next_hue + 137.5) % 360.0;
         (color, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tle::parser::{parse_gp_csv, tests::CSV};
+    use crate::tle::types::FetchCommand;
+    use std::sync::{Arc, Mutex, mpsc};
+
+    #[test]
+    fn csv_group_result_reaches_bevy_entity_and_ui() {
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<FetchCommand>();
+        let (res_tx, res_rx) = mpsc::channel::<FetchResultMsg>();
+        let mut app = App::new();
+        app.init_resource::<NoradIndex>()
+            .init_resource::<ColorHueCounter>()
+            .insert_resource(RightPanelUI {
+                group_loading: true,
+                ..default()
+            })
+            .insert_resource(FetchChannels {
+                cmd_tx,
+                res_rx: Arc::new(Mutex::new(res_rx)),
+            })
+            .add_systems(Update, process_fetch_results_system);
+        let group = "https://celestrak.org/NORAD/elements/gp.php?GROUP=last-30-days&FORMAT=CSV";
+        let elements = parse_gp_csv(CSV).unwrap().remove(1);
+        let epoch = elements.datetime.and_utc();
+        res_tx
+            .send(FetchResultMsg::Success {
+                norad: 101605,
+                elements,
+                group: Some(group.to_owned()),
+                warning: None,
+            })
+            .unwrap();
+        res_tx
+            .send(FetchResultMsg::GroupDone {
+                group: group.to_owned(),
+                count: 1,
+                warning: Some("Using last good snapshot".to_owned()),
+            })
+            .unwrap();
+        app.update();
+        let world = app.world();
+        let entity = world.resource::<NoradIndex>().map[&101605];
+        assert_eq!(world.get::<NoradId>(entity).unwrap().0, 101605);
+        assert_eq!(
+            world.get::<TleComponent>(entity).unwrap().0.epoch_utc,
+            epoch
+        );
+        assert!(world.get::<Propagator>(entity).is_some());
+        assert_eq!(world.get::<SatelliteGroupUrl>(entity).unwrap().0, group);
+        assert!(!world.resource::<RightPanelUI>().group_loading);
+        assert_eq!(
+            world.resource::<RightPanelUI>().error.as_deref(),
+            Some("Using last good snapshot")
+        );
     }
 }

@@ -4,7 +4,7 @@
 
 ## What is Bevy Earth?
 
-Bevy Earth is an interactive 3D application that lets you explore Earth from space while tracking real satellites as they orbit our planet. Using TLE data from the [CelesTrak](https://celestrak.org) satellite database, you can watch thousands of satellites move in their actual orbits around a beautifully rendered Earth model. Try loading all the Starlink satellites in the Group list for some real fun!
+Bevy Earth is an interactive 3D application that lets you explore Earth from space while tracking real satellites as they orbit our planet. Using general perturbations (GP) orbital data from the [CelesTrak](https://celestrak.org) satellite database, you can watch thousands of satellites move in their actual orbits around a beautifully rendered Earth model. Try loading all the Starlink satellites in the Group list for some real fun!
 
 ## Why
 This is a toy project to help me learn Bevy and Rust, along with a good dose of AI pair programming (thank you Anthropic, Google, xAi and OpenAI).
@@ -13,8 +13,8 @@ This is a toy project to help me learn Bevy and Rust, along with a good dose of 
 
 ## Features
 
-- **Real-time Satellite Tracking**: Watch satellites move in their actual orbits using live TLE (Two-Line Element) data
-- **TLE Disk Caching**: Intelligent caching system stores satellite data locally for faster loading and offline access
+- **Real-time Satellite Tracking**: Watch satellites move in their actual orbits using GP orbital elements (including six-digit NORAD IDs)
+- **Orbital Data Caching**: Intelligent caching system stores satellite data locally for faster loading and offline access
 - **Camera Tracking**: Follow any satellite with smooth camera movement as it orbits Earth
 - **Interactive 3D Earth**: Navigate around a detailed Earth model with realistic textures
 - **Moon View**: See the Moon with realistic orbital mechanics and the ability to focus the camera on it
@@ -79,28 +79,20 @@ Stay informed about upcoming space activities:
 - **Launch Library API**: Data is fetched from [The Space Devs Launch Library](https://thespacedevs.com/) and refreshed automatically
 - **Interactive Markers**: Click on launch pad markers to view detailed launch information
 
-## TLE Disk Caching
+## Orbital Data Caching
 
-Bevy Earth features an intelligent disk caching system that dramatically improves satellite loading performance:
+Bevy Earth requests gzip-compressed GP CSV from CelesTrak for individual satellites and satellite groups. Unlike the legacy two-line element (TLE) format, GP CSV can represent catalog IDs of up to nine digits. The orbital elements are passed directly to SGP4 using the same coordinate conventions as before.
 
-- **Automatic Caching**: TLE data is automatically cached to disk after the first fetch, eliminating redundant network requests
-- **Epoch-Based Validation**: Cached data is validated based on TLE epoch timestamps (default: 7-day expiration)
-- **Instant Loading**: Cached satellites load in 1-2ms vs 100-500ms network fetch (50-500x faster)
-- **Offline Access**: Recently viewed satellites remain available even without network connectivity
-- **Stale Fallback**: If network fails and cached data is expired, the app uses stale cache rather than failing completely
-- **Platform Support**: Cross-platform cache directory resolution (macOS, Linux, Windows)
-- **Zero Configuration**: Works automatically with sensible defaults, no setup required
+- **Single satellites:** Reuse cached elements while their epoch is less than seven days old (configurable), or the query was fetched less than two hours ago.
+- **Groups:** Reuse the full last successful group snapshot for at least two hours, including across app restarts. Successful group downloads also populate the individual-satellite cache. The terminal reports `[GP NETWORK]`, `[GP CACHE HIT]`, or `[GP CACHE FALLBACK]` for every group load.
+- **Offline access:** Expired snapshots remain available if a query fails. The UI reports when cached data is being used as a fallback. Empty or malformed responses do not replace a good snapshot.
+- **Download policy:** A given query is attempted at most once per two hours. If CelesTrak returns a non-200 HTTP response, the worker stops further CelesTrak downloads for that app session and reports the error. Investigate before restarting. See [CelesTrak's usage policy](https://celestrak.org/usage-policy.php).
+- **Legacy compatibility:** Existing individual TLE cache files remain readable and are not modified. New GP snapshots and attempt timestamps live in the `gp/` subdirectory. With disk caching disabled or unavailable, the same safeguards apply in memory for the current session.
 
-**Cache Location:**
-- macOS: `~/Library/Caches/bevyearth/tle/`
-- Linux: `~/.cache/bevyearth/tle/`
-- Windows: `%LOCALAPPDATA%\bevyearth\tle\`
-
-**Performance Impact:**
-- 80-90% reduction in Celestrak API requests
-- Near-instant satellite loading from cache
-- Minimal disk usage (~300-500 bytes per satellite)
-- Graceful degradation when offline
+**Cache location:**
+- macOS: `~/Library/Caches/bevyearth/tle/gp/`
+- Linux: `~/.cache/bevyearth/tle/gp/`
+- Windows: `%LOCALAPPDATA%\bevyearth\tle\gp\`
 
 ## Inspiration 
 - https://blog.graysonhead.net/posts/bevy-proc-earth-1

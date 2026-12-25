@@ -1,6 +1,6 @@
-//! TLE (Two-Line Element) data management module
+//! General perturbations (GP) orbital data management module
 //!
-//! This module handles TLE fetching, parsing, and data structures for satellite
+//! This module handles GP CSV fetching, legacy TLE cache reads, and data structures for satellite
 //! orbital elements from external sources like Celestrak.
 
 use bevy::prelude::*;

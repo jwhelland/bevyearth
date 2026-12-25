@@ -6,203 +6,203 @@ use bevy::prelude::*;
 /// Predefined satellite groups available on Celestrak
 pub const SATELLITE_GROUPS: &[(&str, &str)] = &[
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=geo&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=geo&FORMAT=CSV",
         "Active Geosynchronous",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=analyst&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=analyst&FORMAT=CSV",
         "Analyst",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=amateur&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=amateur&FORMAT=CSV",
         "Amateur Radio",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=argos&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=argos&FORMAT=CSV",
         "ARGOS Data Collection",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=beidou&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=beidou&FORMAT=CSV",
         "Beidou",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=cubesat&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=cubesat&FORMAT=CSV",
         "CubeSats",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=dmc&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=dmc&FORMAT=CSV",
         "Disaster Monitoring",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=resource&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=resource&FORMAT=CSV",
         "Earth Resources",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=education&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=education&FORMAT=CSV",
         "Education",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=engineering&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=engineering&FORMAT=CSV",
         "Engineering",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=eutelsat&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=eutelsat&FORMAT=CSV",
         "Eutelsat",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=x-comm&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=x-comm&FORMAT=CSV",
         "Experimental Communications",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=galileo&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=galileo&FORMAT=CSV",
         "Galileo",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?SPECIAL=gpz&FORMAT=tle",
+        "https://celestrak.org/NORAD/elements/gp.php?SPECIAL=gpz&FORMAT=CSV",
         "GEO Protected Zone",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=geodetic&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=geodetic&FORMAT=CSV",
         "Geodetic",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=glo-ops&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=glo-ops&FORMAT=CSV",
         "GLONASS Operational",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=globalstar&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=globalstar&FORMAT=CSV",
         "Globalstar",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=goes&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=goes&FORMAT=CSV",
         "GOES",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=gorizont&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=gorizont&FORMAT=CSV",
         "Gorizont",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=gps-ops&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=gps-ops&FORMAT=CSV",
         "GPS Operational",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=hulianwang&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=hulianwang&FORMAT=CSV",
         "Hulianwang Digui",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=intelsat&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=intelsat&FORMAT=CSV",
         "Intelsat",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=iridium-NEXT&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=iridium-NEXT&FORMAT=CSV",
         "Iridium NEXT",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=iridium&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=iridium&FORMAT=CSV",
         "Iridium",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=last-30-days&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=last-30-days&FORMAT=CSV",
         "Last 30 Days Launches",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=movers&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=movers&FORMAT=CSV",
         "Movers",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=military&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=military&FORMAT=CSV",
         " Miscellaneous Military",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=molniya&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=molniya&FORMAT=CSV",
         "Molniya",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=nnss&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=nnss&FORMAT=CSV",
         "Navy Navigation Satellite System",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=noaa&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=noaa&FORMAT=CSV",
         "NOAA",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=oneweb&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=oneweb&FORMAT=CSV",
         "OneWeb",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=kuiper&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=kuiper&FORMAT=CSV",
         "Kuiper",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=orbcomm&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=orbcomm&FORMAT=CSV",
         "Orbcomm",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=other-comm&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=other-comm&FORMAT=CSV",
         "Other Communications",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=planet&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=planet&FORMAT=CSV",
         "Planet Labs",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=qianfan&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=qianfan&FORMAT=CSV",
         "Qianfan",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=radar&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=radar&FORMAT=CSV",
         "Radar Calibration",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=raduga&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=raduga&FORMAT=CSV",
         "Raduga",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=musson&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=musson&FORMAT=CSV",
         "Russian LEO Navigation",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=sarsat&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=sarsat&FORMAT=CSV",
         "Search & Rescue",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=satnogs&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=satnogs&FORMAT=CSV",
         "SatNOGS",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=sbas&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=sbas&FORMAT=CSV",
         "Satellite-Based Augmentation System",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=science&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=science&FORMAT=CSV",
         "Space & Earth Science",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=ses&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=ses&FORMAT=CSV",
         "SES",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=spire&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=spire&FORMAT=CSV",
         "Spire Global",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=starlink&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=starlink&FORMAT=CSV",
         "Starlink",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=swarm&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=swarm&FORMAT=CSV",
         "Swarm Technologies",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=tdrss&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=tdrss&FORMAT=CSV",
         "Tracking & Data Relay",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=telesat&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=telesat&FORMAT=CSV",
         "Telesat",
     ),
     (
-        "https://celestrak.org/NORAD/elements/gp.php?GROUP=weather&FORMAT=TLE",
+        "https://celestrak.org/NORAD/elements/gp.php?GROUP=weather&FORMAT=CSV",
         "Weather",
     ),
 ];

@@ -1,329 +1,117 @@
-//! TLE disk caching module
-//!
-//! Provides persistent caching of TLE data to disk, reducing network requests
-//! and enabling offline operation for recently-viewed satellites.
+//! Persistent GP snapshots and read-only compatibility with the legacy TLE cache.
 
+use crate::tle::parser::validate_elements;
+use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Duration, Utc};
 use directories::ProjectDirs;
-use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::PathBuf;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sgp4::Elements;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
-/// Serialized cache entry stored as JSON on disk
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CachedTle {
-    pub norad: u32,
-    pub name: Option<String>,
-    pub line1: String,
-    pub line2: String,
-    pub epoch_utc: DateTime<Utc>,
+pub(super) struct Snapshot {
     pub cached_at: DateTime<Utc>,
+    pub elements: Vec<Elements>,
 }
 
-/// TLE disk cache manager
-pub struct TleCache {
-    cache_dir: PathBuf,
-    expiration_days: i64,
-}
-
-impl TleCache {
-    /// Create a new TLE cache with the specified expiration threshold in days
-    ///
-    /// Resolves platform-specific cache directory:
-    /// - macOS: ~/Library/Caches/bevyearth/tle/
-    /// - Linux: ~/.cache/bevyearth/tle/
-    /// - Windows: %LOCALAPPDATA%\bevyearth\tle\
-    ///
-    /// Returns an error if cache directory cannot be resolved or created.
-    pub fn new(expiration_days: i64) -> Result<Self, anyhow::Error> {
-        let proj_dirs = ProjectDirs::from("", "", "bevyearth")
-            .ok_or_else(|| anyhow::anyhow!("Failed to resolve cache directory"))?;
-
-        let cache_dir = proj_dirs.cache_dir().join("tle");
-        Self::new_in_dir(cache_dir, expiration_days)
+impl Snapshot {
+    pub fn recent(&self, now: DateTime<Utc>) -> bool {
+        now.signed_duration_since(self.cached_at) < Duration::hours(2)
     }
 
-    /// Create a new TLE cache rooted at a specific directory
-    ///
-    /// This is primarily intended for tests or custom setups where the
-    /// platform cache directory is not writable.
-    pub fn new_in_dir(cache_dir: PathBuf, expiration_days: i64) -> Result<Self, anyhow::Error> {
-        // Create cache directory if it doesn't exist
-        fs::create_dir_all(&cache_dir)?;
-
-        Ok(Self {
-            cache_dir,
-            expiration_days,
+    pub fn epoch_valid(&self, now: DateTime<Utc>, expiration_days: i64) -> bool {
+        self.elements.iter().all(|e| {
+            now.signed_duration_since(e.datetime.and_utc()) < Duration::days(expiration_days)
         })
     }
+}
 
-    /// Read a cached TLE entry from disk by NORAD ID
-    ///
-    /// Returns Ok(None) if the cache file doesn't exist (cache miss).
-    /// Returns Err if file exists but cannot be read or parsed.
-    pub fn read(&self, norad: u32) -> Result<Option<CachedTle>, anyhow::Error> {
-        let path = self.cache_path(norad);
+#[derive(Deserialize)]
+struct LegacyTle {
+    norad: u32,
+    name: Option<String>,
+    line1: String,
+    line2: String,
+    cached_at: DateTime<Utc>,
+}
 
-        if !path.exists() {
-            return Ok(None);
+pub(super) struct GpCache {
+    legacy_dir: PathBuf,
+    gp_dir: PathBuf,
+}
+
+impl GpCache {
+    pub fn new() -> Result<Self> {
+        let dirs = ProjectDirs::from("", "", "bevyearth").context("no cache directory")?;
+        Self::new_in_dir(dirs.cache_dir().join("tle"))
+    }
+
+    pub fn new_in_dir(legacy_dir: PathBuf) -> Result<Self> {
+        let gp_dir = legacy_dir.join("gp");
+        fs::create_dir_all(&gp_dir)?;
+        Ok(Self { legacy_dir, gp_dir })
+    }
+
+    pub fn read(&self, key: &str) -> Result<Option<Snapshot>> {
+        let snapshot: Option<Snapshot> = read_json(&self.gp_dir.join(format!("{key}.json")))?;
+        if let Some(ref snapshot) = snapshot {
+            ensure!(!snapshot.elements.is_empty(), "empty cached snapshot");
+            for e in &snapshot.elements {
+                validate_elements(e)?;
+            }
         }
-
-        let contents = fs::read_to_string(&path)?;
-        let cached: CachedTle = serde_json::from_str(&contents)?;
-
-        Ok(Some(cached))
+        Ok(snapshot)
     }
 
-    /// Write a TLE entry to disk cache
-    ///
-    /// Creates or overwrites the cache file for the given NORAD ID.
-    pub fn write(&self, entry: &CachedTle) -> Result<(), anyhow::Error> {
-        let path = self.cache_path(entry.norad);
-        let contents = serde_json::to_string_pretty(entry)?;
-        fs::write(&path, contents)?;
-        Ok(())
+    pub fn write(&self, key: &str, snapshot: &Snapshot) -> Result<()> {
+        write_json(&self.gp_dir.join(format!("{key}.json")), snapshot)
     }
 
-    /// Check if a cached TLE entry is still valid based on its epoch
-    ///
-    /// Returns true if the TLE epoch is within the expiration threshold,
-    /// false if it has expired and should be re-fetched.
-    pub fn is_valid(&self, entry: &CachedTle) -> bool {
-        let now = Utc::now();
-        let age = now.signed_duration_since(entry.epoch_utc);
-        age < Duration::days(self.expiration_days)
+    pub fn read_legacy(&self, norad: u32) -> Result<Option<Snapshot>> {
+        let entry: Option<LegacyTle> = read_json(&self.legacy_dir.join(format!("{norad}.json")))?;
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        let elements =
+            Elements::from_tle(entry.name, entry.line1.as_bytes(), entry.line2.as_bytes())?;
+        ensure!(
+            entry.norad == norad && elements.norad_id == u64::from(norad),
+            "legacy cache ID mismatch"
+        );
+        validate_elements(&elements)?;
+        Ok(Some(Snapshot {
+            cached_at: entry.cached_at,
+            elements: vec![elements],
+        }))
     }
 
-    /// Get the file path for a cached TLE entry
-    fn cache_path(&self, norad: u32) -> PathBuf {
-        self.cache_dir.join(format!("{norad}.json"))
+    pub fn last_attempt(&self, key: &str) -> Result<Option<DateTime<Utc>>> {
+        read_json(&self.gp_dir.join(format!("{key}.attempt.json")))
+    }
+
+    pub fn record_attempt(&self, key: &str, now: DateTime<Utc>) -> Result<()> {
+        write_json(&self.gp_dir.join(format!("{key}.attempt.json")), &now)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn unique_temp_dir(test_name: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "bevyearth-tle-cache-{}-{}-{}",
-            test_name,
-            std::process::id(),
-            nanos
-        ))
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match fs::read(path) {
+        Ok(contents) => Ok(Some(serde_json::from_slice(&contents)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
     }
+}
 
-    #[test]
-    fn test_cache_validation() {
-        let cache_dir = unique_temp_dir("validation");
-        let cache = TleCache::new_in_dir(cache_dir, 7).expect("Failed to create cache");
-
-        // Valid entry (recent epoch)
-        let valid_entry = CachedTle {
-            norad: 25544,
-            name: Some("ISS (ZARYA)".to_string()),
-            line1: "1 25544U 98067A   26044.51782528".to_string(),
-            line2: "2 25544  51.6416 247.4627 0006703".to_string(),
-            epoch_utc: Utc::now() - Duration::days(3),
-            cached_at: Utc::now(),
-        };
-        assert!(cache.is_valid(&valid_entry));
-
-        // Expired entry (old epoch)
-        let expired_entry = CachedTle {
-            norad: 25544,
-            name: Some("ISS (ZARYA)".to_string()),
-            line1: "1 25544U 98067A   26044.51782528".to_string(),
-            line2: "2 25544  51.6416 247.4627 0006703".to_string(),
-            epoch_utc: Utc::now() - Duration::days(10),
-            cached_at: Utc::now(),
-        };
-        assert!(!cache.is_valid(&expired_entry));
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    // Do not overwrite the last good snapshot until serialization and writing succeed.
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    fs::write(&tmp, serde_json::to_vec(value)?)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
     }
-
-    #[test]
-    fn test_cache_write_and_read() {
-        let cache_dir = unique_temp_dir("write_and_read");
-        let cache = TleCache::new_in_dir(cache_dir, 7).expect("Failed to create cache");
-
-        // Create a test TLE entry
-        let test_entry = CachedTle {
-            norad: 99999,
-            name: Some("TEST SATELLITE".to_string()),
-            line1: "1 99999U 24001A   26044.51782528  .00000000  00000-0  00000-0 0  9999"
-                .to_string(),
-            line2: "2 99999  51.6416 247.4627 0006703 290.1234  69.8765 15.48919393123456"
-                .to_string(),
-            epoch_utc: Utc::now(),
-            cached_at: Utc::now(),
-        };
-
-        // Write to cache
-        cache.write(&test_entry).expect("Failed to write to cache");
-
-        // Read from cache
-        let cached = cache
-            .read(99999)
-            .expect("Failed to read from cache")
-            .expect("Cache entry not found");
-
-        // Verify data matches
-        assert_eq!(cached.norad, 99999);
-        assert_eq!(cached.name, Some("TEST SATELLITE".to_string()));
-        assert_eq!(cached.line1, test_entry.line1);
-        assert_eq!(cached.line2, test_entry.line2);
-
-        // Verify it's valid (recent epoch)
-        assert!(cache.is_valid(&cached));
-    }
-
-    #[test]
-    fn test_cache_expiration() {
-        let cache_dir = unique_temp_dir("expiration");
-        let cache = TleCache::new_in_dir(cache_dir, 7).expect("Failed to create cache");
-
-        // Create an entry with an old epoch (10 days ago)
-        let old_entry = CachedTle {
-            norad: 88888,
-            name: Some("OLD SATELLITE".to_string()),
-            line1: "1 88888U 24001A   26044.51782528  .00000000  00000-0  00000-0 0  9999"
-                .to_string(),
-            line2: "2 88888  51.6416 247.4627 0006703 290.1234  69.8765 15.48919393123456"
-                .to_string(),
-            epoch_utc: Utc::now() - Duration::days(10),
-            cached_at: Utc::now(),
-        };
-
-        // Write to cache
-        cache.write(&old_entry).expect("Failed to write to cache");
-
-        // Read from cache
-        let cached = cache
-            .read(88888)
-            .expect("Failed to read from cache")
-            .expect("Cache entry not found");
-
-        // Should be marked as expired
-        assert!(!cache.is_valid(&cached));
-    }
-
-    #[test]
-    fn test_cache_miss() {
-        let cache_dir = unique_temp_dir("miss");
-        let cache = TleCache::new_in_dir(cache_dir, 7).expect("Failed to create cache");
-
-        // Try to read a non-existent entry
-        let result = cache.read(77777).expect("Read should not error");
-
-        // Should be None (cache miss)
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_cache_file_persistence() {
-        let cache_dir = unique_temp_dir("persistence");
-        let cache = TleCache::new_in_dir(cache_dir.clone(), 7).expect("Failed to create cache");
-
-        // Write an entry
-        let entry = CachedTle {
-            norad: 55555,
-            name: Some("PERSIST TEST".to_string()),
-            line1: "1 55555U 24001A   26044.51782528  .00000000  00000-0  00000-0 0  9999"
-                .to_string(),
-            line2: "2 55555  51.6416 247.4627 0006703 290.1234  69.8765 15.48919393123456"
-                .to_string(),
-            epoch_utc: Utc::now(),
-            cached_at: Utc::now(),
-        };
-
-        cache.write(&entry).expect("Write should succeed");
-
-        // Create a new cache instance (simulating app restart)
-        let cache2 = TleCache::new_in_dir(cache_dir, 7).expect("Failed to create second cache");
-
-        // Read from the new instance
-        let loaded = cache2
-            .read(55555)
-            .expect("Read should succeed")
-            .expect("Entry should exist");
-
-        // Verify data persisted
-        assert_eq!(loaded.norad, 55555);
-        assert_eq!(loaded.name.as_deref(), Some("PERSIST TEST"));
-    }
-
-    #[test]
-    fn test_cache_with_custom_expiration() {
-        // Short expiration window (1 day)
-        let cache_dir = unique_temp_dir("custom_expiration");
-        let cache = TleCache::new_in_dir(cache_dir, 1).expect("Failed to create cache");
-
-        // Entry from 2 days ago
-        let old_entry = CachedTle {
-            norad: 44444,
-            name: Some("SHORT EXPIRY".to_string()),
-            line1: "1 44444U 24001A   26044.51782528  .00000000  00000-0  00000-0 0  9999"
-                .to_string(),
-            line2: "2 44444  51.6416 247.4627 0006703 290.1234  69.8765 15.48919393123456"
-                .to_string(),
-            epoch_utc: Utc::now() - Duration::days(2),
-            cached_at: Utc::now(),
-        };
-
-        // Should be invalid with 1-day expiration
-        assert!(!cache.is_valid(&old_entry));
-
-        // Long expiration window (30 days)
-        let cache_dir_30 = unique_temp_dir("custom_expiration_30");
-        let cache30 = TleCache::new_in_dir(cache_dir_30, 30).expect("Failed to create cache");
-
-        // Same entry should be valid with 30-day expiration
-        assert!(cache30.is_valid(&old_entry));
-    }
-
-    #[test]
-    fn test_integration_cache_then_network_simulation() {
-        let cache_dir = unique_temp_dir("integration");
-        let cache = TleCache::new_in_dir(cache_dir, 7).expect("Failed to create cache");
-        let test_norad = 33333;
-
-        // Simulate first fetch: cache miss, then network fetch
-        let read_result = cache.read(test_norad);
-        assert!(
-            read_result.as_ref().unwrap().is_none(),
-            "First read should be cache miss"
-        );
-
-        // Simulate network fetch result
-        let network_data = CachedTle {
-            norad: test_norad,
-            name: Some("INTEGRATION TEST".to_string()),
-            line1: "1 33333U 24001A   26044.51782528  .00000000  00000-0  00000-0 0  9999"
-                .to_string(),
-            line2: "2 33333  51.6416 247.4627 0006703 290.1234  69.8765 15.48919393123456"
-                .to_string(),
-            epoch_utc: Utc::now(),
-            cached_at: Utc::now(),
-        };
-
-        // Write network result to cache
-        cache
-            .write(&network_data)
-            .expect("Cache write should succeed");
-
-        // Simulate second fetch: cache hit
-        let cached_result = cache
-            .read(test_norad)
-            .expect("Read should succeed")
-            .expect("Cache should contain entry");
-
-        assert!(cache.is_valid(&cached_result), "Cache should be valid");
-        assert_eq!(cached_result.norad, test_norad);
-        assert_eq!(cached_result.name.as_deref(), Some("INTEGRATION TEST"));
-    }
+    Ok(())
 }

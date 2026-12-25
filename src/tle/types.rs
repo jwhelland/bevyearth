@@ -7,7 +7,7 @@ use std::sync::{
     mpsc::{Receiver, Sender},
 };
 
-/// TLE data structure
+/// Epoch of the general perturbations orbital elements
 #[derive(Clone)]
 pub struct TleData {
     pub epoch_utc: DateTime<Utc>,
@@ -27,11 +27,9 @@ pub enum FetchCommand {
 pub enum FetchResultMsg {
     Success {
         norad: u32,
-        name: Option<String>,
-        line1: String,
-        line2: String,
-        epoch_utc: DateTime<Utc>,
+        elements: sgp4::Elements,
         group: Option<String>,
+        warning: Option<String>,
     },
     Failure {
         norad: u32,
@@ -40,6 +38,7 @@ pub enum FetchResultMsg {
     GroupDone {
         group: String,
         count: usize,
+        warning: Option<String>,
     },
     GroupFailure {
         group: String,
@@ -54,14 +53,14 @@ pub struct FetchChannels {
     pub res_rx: Arc<Mutex<Receiver<FetchResultMsg>>>,
 }
 
-/// Configuration for TLE disk caching
+/// Configuration for GP disk caching
 #[derive(Resource, Clone)]
 pub struct TleCacheConfig {
     /// Whether disk caching is enabled
     pub enabled: bool,
-    /// Number of days before a cached TLE is considered expired
+    /// Number of days before cached orbital elements are considered expired
     pub expiration_days: i64,
-    /// Enable verbose logging of cache hits/misses
+    /// Enable verbose cache logging
     pub verbose_logging: bool,
 }
 
