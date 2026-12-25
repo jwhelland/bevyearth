@@ -2108,7 +2108,7 @@ fn setup_ui(
         );
         spawn_pill_chip(
             parent,
-            "TLE Fetcher: --",
+            "GP Fetcher: --",
             LabelStyle::normal(11.0),
             FetchStatusText,
         );
@@ -3338,9 +3338,9 @@ fn update_status_texts(
     }
     for mut text in &mut texts.p1() {
         text.0 = if fetch.is_some() {
-            "TLE Fetcher: Active".to_string()
+            "GP Fetcher: Active".to_string()
         } else {
-            "TLE Fetcher: Inactive".to_string()
+            "GP Fetcher: Inactive".to_string()
         };
     }
     for mut text in &mut texts.p2() {
@@ -3958,7 +3958,9 @@ fn process_pending_add(
     right_ui.pending_add = false;
 
     let input = right_ui.input.trim();
-    let norad = if let Ok(value) = input.parse::<u32>() {
+    let norad = if let Ok(value) = input.parse::<u32>()
+        && (1..=999_999_999).contains(&value)
+    {
         value
     } else {
         right_ui.error = Some("Invalid NORAD ID".to_string());

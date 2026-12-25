@@ -17,6 +17,8 @@ bevy = { version = "0.20.1", features = ["bevy_feathers", "bevy_ui_widgets"] }
 bevy_camera_controller = { version = "0.20.1", features = ["pan_orbit_camera"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 directories = "6"
+csv = "1"
+flate2 = "1"
 # Async HTTP + TLS
 reqwest = { version = "0.12", default-features = false, features = ["http2", "charset", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
