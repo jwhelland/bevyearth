@@ -1,13 +1,12 @@
 //! Satellite systems for propagation and position updates
 
-use crate::core::coordinates::EARTH_RADIUS_KM;
-use crate::core::space::{WorldEcefKm, ecef_to_bevy_km};
+use crate::core::space::{EARTH_RADIUS_KM_F64, WorldEcefKm, ecef_to_bevy_km};
 use crate::orbital::{
     Dut1, SimulationTime, eci_to_ecef_km, gmst_rad_with_dut1, minutes_since_epoch,
 };
 use crate::satellite::components::{
-    NoradId, OrbitTrail, Propagator, Satellite, SatelliteColor, SatelliteFlags, SatelliteGroupUrl,
-    SatelliteName, TleComponent, TrailPoint,
+    NoradId, OrbitTrail, PropagationError, Propagator, Satellite, SatelliteColor, SatelliteFlags,
+    SatelliteGroupUrl, SatelliteName, TleComponent, TrailPoint,
 };
 use crate::satellite::resources::{GroupMaterialCache, GroupRegistry, SatelliteRenderAssets};
 use bevy::color::LinearRgba;
@@ -20,11 +19,11 @@ type PropagateQuery<'w, 's> = Query<
     's,
     (
         Entity,
-        &'static TleComponent,
-        &'static Propagator,
+        Option<(&'static TleComponent, &'static Propagator)>,
         &'static mut Transform,
-        &'static mut SatelliteColor,
+        &'static mut Visibility,
         Option<&'static mut WorldEcefKm>,
+        Has<PropagationError>,
     ),
     With<Satellite>,
 >;
@@ -41,8 +40,12 @@ type UnmaterializedQuery<'w, 's> = Query<
     (With<Satellite>, Without<Mesh3d>),
 >;
 
-type SatellitesWithoutTrailQuery<'w, 's> =
-    Query<'w, 's, (Entity, &'static SatelliteFlags), (With<Satellite>, Without<OrbitTrail>)>;
+type SatellitesWithoutTrailQuery<'w, 's> = Query<
+    'w,
+    's,
+    (Entity, &'static SatelliteFlags),
+    (With<Satellite>, With<WorldEcefKm>, Without<OrbitTrail>),
+>;
 
 fn emissive_scale(intensity: f32) -> f32 {
     // Square for perceptual control: low values have more visible effect, high values still pop.
@@ -65,20 +68,40 @@ pub fn propagate_satellites_system(
     mut commands: Commands,
 ) {
     let gmst = gmst_rad_with_dut1(sim_time.current_utc, **dut1);
-    for (entity, tle_comp, propagator, mut transform, _color, world_opt) in &mut q {
-        let mins = minutes_since_epoch(sim_time.current_utc, tle_comp.0.epoch_utc);
-        // sgp4 2.3.0 expects MinutesSinceEpoch newtype and returns arrays
-        if let Ok(state) = propagator.0.propagate(sgp4::MinutesSinceEpoch(mins)) {
-            let pos = state.position; // [f64; 3] in km (TEME)
-            let eci = DVec3::new(pos[0], pos[1], pos[2]);
-            let ecef = eci_to_ecef_km(eci, gmst);
+    for (entity, model, mut transform, mut visibility, world, failed) in &mut q {
+        let position = model.and_then(|(tle, propagator)| {
+            let mins = minutes_since_epoch(sim_time.current_utc, tle.0.epoch_utc);
+            let state = propagator.0.propagate(sgp4::MinutesSinceEpoch(mins)).ok()?;
+            let ecef = eci_to_ecef_km(DVec3::from_array(state.position), gmst);
+            // SGP4 can return a position inside Earth for a decayed orbit.
+            (ecef.is_finite() && ecef.length_squared() > EARTH_RADIUS_KM_F64.powi(2))
+                .then_some(ecef)
+        });
 
-            transform.translation = ecef_to_bevy_km(ecef);
-            if let Some(mut world) = world_opt {
-                world.0 = ecef;
-            } else {
-                commands.entity(entity).insert(WorldEcefKm(ecef));
+        let Some(ecef) = position else {
+            // Keep the model for retries, but never expose a stale position
+            // to the camera, trails, ground tracks or visibility calculations.
+            if world.is_some() {
+                *visibility = Visibility::Hidden;
+                commands
+                    .entity(entity)
+                    .remove::<(WorldEcefKm, OrbitTrail)>();
             }
+            if model.is_some() && !failed {
+                commands.entity(entity).insert(PropagationError);
+            }
+            continue;
+        };
+
+        transform.translation = ecef_to_bevy_km(ecef);
+        if let Some(mut world) = world {
+            world.0 = ecef;
+        } else {
+            *visibility = Visibility::Visible;
+            commands.entity(entity).insert(WorldEcefKm(ecef));
+        }
+        if failed {
+            commands.entity(entity).remove::<PropagationError>();
         }
     }
 }
@@ -125,9 +148,8 @@ pub fn materialize_satellite_entities_system(
         commands.entity(entity).insert((
             Mesh3d(render_assets.sphere_mesh.clone()),
             MeshMaterial3d(material_handle),
-            Transform::from_xyz(EARTH_RADIUS_KM + 5000.0, 0.0, 0.0)
-                .with_scale(Vec3::splat(sphere_radius)),
-            Visibility::Visible,
+            Transform::from_scale(Vec3::splat(sphere_radius)),
+            Visibility::Hidden,
             Name::new(format!("Satellite {}", norad_id.0)),
         ));
     }
@@ -149,6 +171,16 @@ pub fn update_orbit_trails_system(
             // Clear trail if disabled
             trail.history.clear();
             continue;
+        }
+
+        // "Now" can rewind hours of accelerated time. Start a new trail
+        // immediately instead of waiting for the old timestamps to pass.
+        if trail
+            .history
+            .last()
+            .is_some_and(|last| last.timestamp > current_time)
+        {
+            trail.history.clear();
         }
 
         // Check if enough time has passed to add a new trail point
@@ -326,5 +358,139 @@ pub fn update_group_colors_system(
                     * emissive_scale(config_bundle.render_cfg.emissive_intensity);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tle::TleData;
+    use crate::ui::UiConfigBundle;
+    use chrono::Duration;
+
+    #[test]
+    fn rewind_restarts_trail_at_the_current_position() {
+        let mut app = App::new();
+        app.init_resource::<SimulationTime>()
+            .init_resource::<UiConfigBundle>()
+            .add_systems(Update, update_orbit_trails_system);
+        let now = app.world().resource::<SimulationTime>().current_utc;
+        let position = DVec3::X * 6800.0;
+        let id = app
+            .world_mut()
+            .spawn((
+                Satellite,
+                SatelliteFlags {
+                    show_trail: true,
+                    ..default()
+                },
+                WorldEcefKm(position),
+                OrbitTrail {
+                    history: vec![TrailPoint {
+                        position_ecef_km: DVec3::Y * 6800.0,
+                        timestamp: now + Duration::hours(3),
+                    }],
+                },
+            ))
+            .id();
+
+        app.update();
+        let history = &app.world().get::<OrbitTrail>(id).unwrap().history;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].timestamp, now);
+        assert_eq!(history[0].position_ecef_km, position);
+
+        for (seconds, expected) in [(1, 1), (2, 2)] {
+            app.world_mut().resource_mut::<SimulationTime>().current_utc =
+                now + Duration::seconds(seconds);
+            app.update();
+            assert_eq!(
+                app.world().get::<OrbitTrail>(id).unwrap().history.len(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn failed_prediction_invalidates_position_and_recovers_on_rewind() {
+        // SGP4 verification case 33333 fails 25 minutes after epoch.
+        let elements = sgp4::Elements::from_tle(
+            None,
+            b"1 33333U 05037B   05333.02012661  .25992681  00000-0  24476-3 0  1532",
+            b"2 33333  96.4736 157.9986 9950000 244.0492 110.6523  4.00004038 10700",
+        )
+        .unwrap();
+        let epoch = elements.datetime.and_utc();
+        let model = sgp4::Constants::from_elements(&elements).unwrap();
+        assert!(model.propagate(sgp4::MinutesSinceEpoch(25.0)).is_err());
+
+        let mut app = App::new();
+        app.init_resource::<Dut1>()
+            .init_resource::<UiConfigBundle>()
+            .init_resource::<GroupMaterialCache>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .insert_resource(SimulationTime {
+                current_utc: epoch,
+                time_scale: 1.0,
+            })
+            .add_systems(Startup, init_satellite_render_assets)
+            .add_systems(
+                Update,
+                (
+                    materialize_satellite_entities_system,
+                    propagate_satellites_system,
+                    update_orbit_trails_system,
+                )
+                    .chain(),
+            );
+        let id = app
+            .world_mut()
+            .spawn((
+                Satellite,
+                NoradId(33333),
+                SatelliteColor(Color::WHITE),
+                SatelliteFlags {
+                    show_trail: true,
+                    ..default()
+                },
+            ))
+            .id();
+        app.update();
+        assert_eq!(app.world().get::<Visibility>(id), Some(&Visibility::Hidden));
+        assert!(app.world().get::<PropagationError>(id).is_none());
+
+        app.world_mut().entity_mut(id).insert((
+            TleComponent(TleData { epoch_utc: epoch }),
+            Propagator(model),
+        ));
+        app.update();
+        let original = app.world().get::<WorldEcefKm>(id).unwrap().0;
+        assert_eq!(
+            app.world().get::<Visibility>(id),
+            Some(&Visibility::Visible)
+        );
+        assert!(app.world().get::<OrbitTrail>(id).is_some());
+
+        app.world_mut().resource_mut::<SimulationTime>().current_utc =
+            epoch + Duration::minutes(25);
+        app.update();
+        let failed = app.world().entity(id);
+        assert!(failed.contains::<PropagationError>());
+        assert!(failed.contains::<Propagator>());
+        assert!(!failed.contains::<WorldEcefKm>());
+        assert!(!failed.contains::<OrbitTrail>());
+        assert_eq!(failed.get::<Visibility>(), Some(&Visibility::Hidden));
+
+        app.world_mut().resource_mut::<SimulationTime>().current_utc = epoch;
+        app.update();
+        let recovered = app.world().entity(id);
+        assert!(!recovered.contains::<PropagationError>());
+        assert_eq!(recovered.get::<Visibility>(), Some(&Visibility::Visible));
+        assert_eq!(recovered.get::<WorldEcefKm>().unwrap().0, original);
+        assert_eq!(
+            recovered.get::<Transform>().unwrap().translation,
+            ecef_to_bevy_km(original)
+        );
     }
 }

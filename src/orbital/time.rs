@@ -3,6 +3,7 @@
 use bevy::math::DVec3;
 use bevy::prelude::*;
 use chrono::{DateTime, Duration, Utc};
+use std::time::Duration as RealDuration;
 
 use crate::core::coordinates::{eci_to_ecef_km, gmst_rad_with_dut1, julian_date_utc};
 
@@ -25,16 +26,18 @@ impl Default for SimulationTime {
     }
 }
 
-/// System to advance simulation UTC by scale
-pub fn advance_simulation_clock(time: Res<Time>, mut sim_time: ResMut<SimulationTime>) {
-    let scaled = (time.delta_secs() * sim_time.time_scale).max(0.0);
-    let whole = scaled.trunc() as i64;
-    let nanos = ((scaled - scaled.trunc()) * 1_000_000_000.0) as i64;
-    if whole != 0 {
-        sim_time.current_utc += Duration::seconds(whole);
+impl SimulationTime {
+    fn advance_by(&mut self, elapsed: RealDuration) {
+        let scaled = elapsed.mul_f64(f64::from(self.time_scale.max(0.0)));
+        self.current_utc += Duration::from_std(scaled).expect("simulation step fits in chrono");
     }
-    if nanos != 0 {
-        sim_time.current_utc += Duration::nanoseconds(nanos);
+}
+
+/// Bevy caps virtual time during stalls. Use the full real interval so that
+/// returning to 1x also preserves any offset accumulated during fast-forward.
+pub fn advance_simulation_clock(time: Res<Time<Real>>, mut sim_time: ResMut<SimulationTime>) {
+    if !time.delta().is_zero() && sim_time.time_scale > 0.0 {
+        sim_time.advance_by(time.delta());
     }
 }
 
@@ -82,18 +85,57 @@ pub fn sun_direction_from_utc(utc: DateTime<Utc>, dut1_seconds: f64) -> DVec3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::time::{TimePlugin, TimeUpdateStrategy};
 
-    // Helper function for testing time advancement without Bevy resources
     fn test_advance_time(sim_time: &mut SimulationTime, delta_seconds: f32) {
-        let scaled = (delta_seconds * sim_time.time_scale).max(0.0);
-        let whole = scaled.trunc() as i64;
-        let nanos = ((scaled - scaled.trunc()) * 1_000_000_000.0) as i64;
-        if whole != 0 {
-            sim_time.current_utc += Duration::seconds(whole);
-        }
-        if nanos != 0 {
-            sim_time.current_utc += Duration::nanoseconds(nanos);
-        }
+        sim_time.advance_by(RealDuration::from_secs_f32(delta_seconds));
+    }
+
+    #[test]
+    fn real_clock_survives_stalls_and_keeps_the_fast_forward_offset() {
+        let start = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let interval = RealDuration::new(60, 123_456_789);
+        let step = Duration::from_std(interval).unwrap();
+        let mut app = App::new();
+        app.add_plugins((TimePlugin, crate::orbital::OrbitalPlugin))
+            .insert_resource(TimeUpdateStrategy::ManualDuration(interval))
+            .insert_resource(SimulationTime {
+                current_utc: start,
+                time_scale: 1.0,
+            });
+
+        // Bevy establishes its real-time baseline on the first update.
+        app.update();
+        assert_eq!(app.world().resource::<SimulationTime>().current_utc, start);
+        app.update();
+        assert_eq!(
+            app.world().resource::<SimulationTime>().current_utc,
+            start + step
+        );
+        app.world_mut().resource_mut::<SimulationTime>().time_scale = 1000.0;
+        app.update();
+        app.world_mut().resource_mut::<SimulationTime>().time_scale = 1.0;
+        app.update();
+        assert_eq!(
+            app.world().resource::<SimulationTime>().current_utc,
+            start + step * 1002
+        );
+    }
+
+    #[test]
+    fn resetting_during_input_does_not_count_the_last_frame_twice() {
+        let now = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let mut app = App::new();
+        app.add_plugins((TimePlugin, crate::orbital::OrbitalPlugin))
+            .insert_resource(TimeUpdateStrategy::ManualDuration(RealDuration::from_secs(
+                60,
+            )));
+        app.update();
+        app.add_systems(PreUpdate, move |mut clock: ResMut<SimulationTime>| {
+            clock.current_utc = now;
+        });
+        app.update();
+        assert_eq!(app.world().resource::<SimulationTime>().current_utc, now);
     }
 
     #[test]

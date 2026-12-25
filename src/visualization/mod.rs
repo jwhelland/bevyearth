@@ -51,7 +51,8 @@ impl Plugin for VisualizationPlugin {
                 Update,
                 (
                     draw_axes,
-                    draw_city_to_satellite_arrows,
+                    draw_city_to_satellite_arrows
+                        .after(crate::satellite::propagate_satellites_system),
                     lighting::update_sun_light_direction,
                 ),
             )

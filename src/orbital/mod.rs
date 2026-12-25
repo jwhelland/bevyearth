@@ -39,14 +39,18 @@ pub struct OrbitalPlugin;
 
 impl Plugin for OrbitalPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<SimulationTime>()
-            .init_resource::<Dut1>()
-            .init_resource::<SunDirection>()
-            .init_resource::<MoonEcefKm>()
-            .add_systems(Update, advance_simulation_clock)
-            .add_systems(
-                Update,
-                (update_sun_direction, moon::update_moon_state).after(advance_simulation_clock),
-            );
+        // Sample UTC at startup, after plugin construction. Advance before UI
+        // input so a "Now" reset never also accrues the previous frame's delta.
+        app.add_systems(PreStartup, |mut commands: Commands| {
+            commands.init_resource::<SimulationTime>();
+        })
+        .init_resource::<Dut1>()
+        .init_resource::<SunDirection>()
+        .init_resource::<MoonEcefKm>()
+        .add_systems(
+            First,
+            advance_simulation_clock.after(bevy::time::TimeSystems),
+        )
+        .add_systems(Update, (update_sun_direction, moon::update_moon_state));
     }
 }

@@ -38,7 +38,8 @@ impl Plugin for SatellitePlugin {
             .add_systems(
                 Update,
                 (
-                    materialize_satellite_entities_system,
+                    materialize_satellite_entities_system
+                        .after(crate::tle::process_fetch_results_system),
                     propagate_satellites_system.after(materialize_satellite_entities_system),
                     update_orbit_trails_system.after(propagate_satellites_system),
                     draw_orbit_trails_system.after(update_orbit_trails_system),
