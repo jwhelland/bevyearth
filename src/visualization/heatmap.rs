@@ -2,7 +2,7 @@
 //!
 //! This module provides real-time satellite visibility heatmapping on the Earth surface.
 //! It colors Earth mesh vertices based on the number of visible satellites from each point,
-//! using efficient chunked updates for smooth performance.
+//! using a background task for each snapshot.
 
 use bevy::ecs::system::SystemParam;
 use bevy::math::DVec3;
@@ -10,11 +10,10 @@ use bevy::prelude::*;
 use bevy::tasks::{ComputeTaskPool, Task, block_on};
 use std::time::Instant;
 
-use crate::core::coordinates::{
-    EARTH_RADIUS_KM, hemisphere_prefilter_ecef_dvec, los_visible_ecef_dvec,
-};
-use crate::core::space::{WorldEcefKm, bevy_to_ecef_km};
-use crate::satellite::Satellite;
+use crate::core::coordinates::{hemisphere_prefilter_ecef_dvec, los_visible_ecef_dvec};
+use crate::core::space::{EARTH_RADIUS_KM_F64, WorldEcefKm, bevy_to_ecef_km};
+use crate::orbital::SimulationTime;
+use crate::satellite::{Satellite, components::PropagationError, propagate_satellites_system};
 use crate::visualization::colormaps::turbo_colormap;
 use crate::visualization::earth::EarthMeshHandle;
 
@@ -88,6 +87,7 @@ struct HeatmapParams<'w, 's> {
     meshes: ResMut<'w, Assets<Mesh>>,
     materials: ResMut<'w, Assets<StandardMaterial>>,
     satellite_query: Query<'w, 's, &'static WorldEcefKm, With<Satellite>>,
+    new_errors: Query<'w, 's, (), (With<Satellite>, Added<PropagationError>)>,
     heatmap_query: Query<
         'w,
         's,
@@ -121,7 +121,7 @@ impl Plugin for HeatmapPlugin {
                 Update,
                 (
                     initialize_heatmap_system,
-                    update_heatmap_system,
+                    update_heatmap_system.after(propagate_satellites_system),
                     toggle_heatmap_visibility,
                 )
                     .chain(),
@@ -210,20 +210,24 @@ fn create_heatmap_overlay(
     overlay_mesh_handle
 }
 
-/// Main heatmap update system with chunked processing
+/// Update the overlay from a snapshot of valid positions.
 fn update_heatmap_system(
     config: Res<HeatmapConfig>,
     mut state: ResMut<HeatmapState>,
+    clock: Res<SimulationTime>,
+    mut last_utc: Local<Option<chrono::DateTime<chrono::Utc>>>,
     params: HeatmapParams,
 ) {
     let HeatmapParams {
         mut meshes,
         mut materials,
         satellite_query,
+        new_errors,
         heatmap_query,
     } = params;
 
     if !config.enabled {
+        state.pending_task = None;
         return;
     }
 
@@ -258,34 +262,35 @@ fn update_heatmap_system(
     // Collect current satellite positions in ECEF
     let satellite_positions_ecef: Vec<DVec3> = collect_satellite_positions_ecef(&satellite_query);
 
-    if satellite_positions_ecef.is_empty() {
-        // No satellites - completely hide the heatmap overlay
-        if let Some(mut material) = materials.get_mut(&material3d.0) {
-            material.base_color.set_alpha(0.0);
-        }
-
-        // Clear vertex colors so they don't interfere
+    // A task started before a rewind or propagation failure must never
+    // republish the old positions, even when other satellites remain valid.
+    let rewound = last_utc
+        .replace(clock.current_utc)
+        .is_some_and(|t| t > clock.current_utc);
+    let invalidated = rewound || !new_errors.is_empty();
+    if invalidated || satellite_positions_ecef.is_empty() {
+        state.pending_task = None;
+        state.vertex_counts.fill(0);
         clear_vertex_colors(&mut mesh);
-
-        state.last_update_instant = Instant::now();
+    }
+    if satellite_positions_ecef.is_empty() {
         return;
     }
 
     // Spawn new async task if ready
     if state.pending_task.is_none()
-        && state.last_update_instant.elapsed().as_secs_f32() >= config.update_period_s
+        && (invalidated
+            || state.last_update_instant.elapsed().as_secs_f32() >= config.update_period_s)
     {
         let positions = state.vertex_positions.clone();
-        let satellites = satellite_positions_ecef.clone();
-        let earth_radius = f64::from(EARTH_RADIUS_KM);
+        let satellites = satellite_positions_ecef;
 
         let task = ComputeTaskPool::get().spawn(async move {
             let mut counts = vec![0u32; positions.len()];
             for (i, vertex_pos) in positions.iter().enumerate() {
-                let surface_point_bevy = vertex_pos.normalize() * EARTH_RADIUS_KM;
-                let surface_point_ecef = bevy_to_ecef_km(surface_point_bevy);
+                let surface_point_ecef = surface_point_ecef_km(*vertex_pos);
                 counts[i] =
-                    count_visible_satellites(&surface_point_ecef, &satellites, earth_radius);
+                    count_visible_satellites(&surface_point_ecef, &satellites, EARTH_RADIUS_KM_F64);
             }
             counts
         });
@@ -315,6 +320,12 @@ fn update_heatmap_system(
             state.pending_task = Some(task);
         }
     }
+}
+
+// Normalize after widening. A point rounded below the surface in f32
+// makes even an unobstructed ray appear to intersect Earth near its origin.
+fn surface_point_ecef_km(vertex: Vec3) -> DVec3 {
+    bevy_to_ecef_km(vertex).normalize() * EARTH_RADIUS_KM_F64
 }
 
 /// Collect satellite positions in ECEF coordinates
@@ -437,5 +448,32 @@ fn clear_vertex_colors(mesh: &mut Mesh) {
         let vertex_count = positions.len();
         let transparent_colors: Vec<[f32; 4]> = vec![[0.0, 0.0, 0.0, 0.0]; vertex_count];
         mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, transparent_colors);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oblique_mesh_vertices_keep_near_horizon_satellites_visible() {
+        let radius = EARTH_RADIUS_KM_F64;
+        for vertex in [
+            Vec3::new(1806.4813, -4963.2676, -3562.6172),
+            Vec3::new(1.0, 2.0, 3.0),
+            Vec3::splat(1.0),
+        ] {
+            let surface = surface_point_ecef_km(vertex);
+            assert!((surface.length() - radius).abs() < 1e-9);
+
+            // At 2,500 km along the tangent, both satellites are in orbit.
+            // Only the one above the observer's tangent plane is visible.
+            let up = surface.normalize();
+            let horizon = surface + up.cross(DVec3::Z).normalize() * 2500.0;
+            let above = horizon + up;
+            let below = horizon - up;
+            assert_eq!(count_visible_satellites(&surface, &[above], radius), 1);
+            assert_eq!(count_visible_satellites(&surface, &[below], radius), 0);
+        }
     }
 }

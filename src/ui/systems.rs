@@ -662,7 +662,7 @@ impl Plugin for UiSystemsPlugin {
                     navigate_focus_with_arrows,
                     // IMPORTANT: this despawns/spawns UI entities; it must run after any system
                     // that might queue commands targeting the current list rows.
-                    update_satellite_list,
+                    update_satellite_list.after(crate::satellite::propagate_satellites_system),
                     update_launch_library_lists,
                     manage_color_picker_system,
                     update_group_list_visuals,

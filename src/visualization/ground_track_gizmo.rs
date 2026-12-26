@@ -35,7 +35,9 @@ impl Plugin for GroundTrackGizmoPlugin {
             Update,
             (
                 manage_ground_track_gizmo_components_system,
-                draw_ground_track_gizmos_system.after(manage_ground_track_gizmo_components_system),
+                draw_ground_track_gizmos_system
+                    .after(manage_ground_track_gizmo_components_system)
+                    .after(crate::satellite::propagate_satellites_system),
             ),
         );
     }
