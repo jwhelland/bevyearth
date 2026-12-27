@@ -51,12 +51,20 @@ This is a toy project to help me learn Bevy and Rust, along with a good dose of 
   - `L`: Toggle bottom panel (status)
   - `V`: Toggle 3D viewport cropping
 
+## Large constellations
+
+The satellite list creates controls only for the visible rows and a few nearby rows. Scroll through the full group or close the panel without interrupting tracking, trails, or orbital updates. Hover over a row or focus one of its controls to see the full satellite name below the list.
+
+When the status bar shows **Trails simplified**, the app is sharing a budget of 512,000 history points and 160,000 line segments across enabled trails. The tracked satellite gets first priority for full detail. Nearby satellites get more drawing detail than distant ones.
+
+The visibility heatmap updates once a complete snapshot is ready. **Base chunk size** controls how many vertices each background task handles for large groups. Small groups process more vertices per task. **Chunks/frame** limits how many tasks can start in one frame.
+
 ## Satellite Camera Tracking
 
 The camera tracking feature allows you to follow satellites as they move through their orbits:
 
 1. **Start Tracking**: Click on any satellite's NORAD ID in the satellite list
-2. **Visual Indicators**: Tracked satellite shows a 📹 icon and highlighted button
+2. **Visual Indicators**: The tracked satellite has a highlighted button with `>` before its NORAD ID
 3. **Stop Tracking**: Use the "Stop Tracking" button in the Camera Tracking section or click the NORAD ID again
 4. **Configure**: Adjust tracking distance (1-20km) and smoothness in the UI
 5. **Switch Targets**: Click another satellite to switch tracking

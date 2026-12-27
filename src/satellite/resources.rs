@@ -36,6 +36,15 @@ impl Default for OrbitTrailConfig {
         }
     }
 }
+
+/// Current trail load, including any automatic reduction in sample density.
+#[derive(Resource, Default, PartialEq)]
+pub struct TrailStats {
+    pub reduced: bool,
+    pub points: usize,
+    pub segments: usize,
+}
+
 /// Resource for tracking the selected satellite for camera focus
 #[derive(Resource)]
 pub struct SelectedSatellite {

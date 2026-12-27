@@ -2,18 +2,20 @@
 //!
 //! This module provides real-time satellite visibility heatmapping on the Earth surface.
 //! It colors Earth mesh vertices based on the number of visible satellites from each point,
-//! using a background task for each snapshot.
+//! publishing complete snapshots computed in bounded background tasks.
 
-use bevy::ecs::system::SystemParam;
 use bevy::math::DVec3;
+use bevy::mesh::VertexAttributeValues;
 use bevy::prelude::*;
-use bevy::tasks::{ComputeTaskPool, Task, block_on};
+use bevy::tasks::{AsyncComputeTaskPool, Task, futures::check_ready};
+use chrono::{DateTime, Utc};
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::core::coordinates::{hemisphere_prefilter_ecef_dvec, los_visible_ecef_dvec};
 use crate::core::space::{EARTH_RADIUS_KM_F64, WorldEcefKm, bevy_to_ecef_km};
 use crate::orbital::SimulationTime;
-use crate::satellite::{Satellite, components::PropagationError, propagate_satellites_system};
+use crate::satellite::{Satellite, components::Propagator, propagate_satellites_system};
 use crate::visualization::colormaps::turbo_colormap;
 use crate::visualization::earth::EarthMeshHandle;
 
@@ -34,9 +36,9 @@ pub struct HeatmapConfig {
     pub range_mode: RangeMode,
     /// Fixed maximum count for normalization (used when `range_mode` is Fixed)
     pub fixed_max: Option<u32>,
-    /// Performance tuning: vertices to process per frame
+    /// Base vertices per task. Small groups can cover more vertices at the same cost.
     pub chunk_size: usize,
-    /// Performance tuning: chunks to process per frame
+    /// Performance tuning: maximum new tasks per frame
     pub chunks_per_frame: usize,
 }
 
@@ -58,59 +60,113 @@ impl Default for HeatmapConfig {
             range_mode: RangeMode::Auto,
             fixed_max: Some(20),
             chunk_size: 2000,
-            chunks_per_frame: 1,
+            chunks_per_frame: 3,
         }
     }
 }
 
-/// Runtime state for heatmap system
-#[derive(Resource)]
+/// Only completed snapshots can reach the render mesh.
+#[derive(Resource, Default)]
 pub struct HeatmapState {
-    /// Last update timestamp
-    pub last_update_instant: Instant,
-    /// Earth mesh handle for vertex color updates
-    pub earth_mesh_handle: Option<Handle<Mesh>>,
-    /// Visibility counts per vertex
+    surface: Arc<[DVec3]>,
     pub vertex_counts: Vec<u32>,
-    /// Computed color buffer for vertices
-    pub color_buffer: Vec<[f32; 4]>,
-    /// Vertex positions (cached for performance)
-    pub vertex_positions: Vec<Vec3>,
-    /// Whether vertex positions have been cached
-    pub positions_cached: bool,
-    /// In-flight async task for computing visibility counts
-    pub pending_task: Option<Task<Vec<u32>>>,
+    pub published_utc: Option<DateTime<Utc>>,
+    pending: Option<Snapshot>,
+    last_started: Option<Instant>,
+    last_utc: Option<DateTime<Utc>>,
+    satellite_count: usize,
 }
 
-#[derive(SystemParam)]
-struct HeatmapParams<'w, 's> {
-    meshes: ResMut<'w, Assets<Mesh>>,
-    materials: ResMut<'w, Assets<StandardMaterial>>,
-    satellite_query: Query<'w, 's, &'static WorldEcefKm, With<Satellite>>,
-    new_errors: Query<'w, 's, (), (With<Satellite>, Added<PropagationError>)>,
-    heatmap_query: Query<
-        'w,
-        's,
-        (&'static Mesh3d, &'static MeshMaterial3d<StandardMaterial>),
-        With<HeatmapOverlay>,
-    >,
+struct Snapshot {
+    utc: DateTime<Utc>,
+    satellites: Arc<[DVec3]>,
+    counts: Vec<u32>,
+    next_vertex: usize,
+    tasks: Vec<(usize, Task<Vec<u32>>)>,
 }
 
-impl Default for HeatmapState {
-    fn default() -> Self {
-        Self {
-            last_update_instant: Instant::now(),
-            earth_mesh_handle: None,
-            vertex_counts: Vec::new(),
-            color_buffer: Vec::new(),
-            vertex_positions: Vec::new(),
-            positions_cached: false,
-            pending_task: None,
-        }
+impl HeatmapConfig {
+    fn vertices_per_task(&self, satellite_count: usize) -> usize {
+        // Avoid spreading inexpensive work (e.g. the ISS alone) over many
+        // frames. A default task can handle at least 128k visibility tests.
+        let base = self.chunk_size.max(1);
+        base.max(base.saturating_mul(64) / satellite_count.max(1))
     }
 }
 
-/// Plugin for satellite visibility heatmap
+impl Snapshot {
+    fn new(utc: DateTime<Utc>, satellites: Arc<[DVec3]>, vertex_count: usize) -> Self {
+        Self {
+            utc,
+            satellites,
+            counts: vec![0; vertex_count],
+            next_vertex: 0,
+            tasks: Vec::new(),
+        }
+    }
+
+    /// Only poll ready results. Workers own immutable inputs and private
+    /// output ranges, so dropping this snapshot also discards any late work.
+    fn advance(&mut self, surface: &Arc<[DVec3]>, config: &HeatmapConfig) -> bool {
+        self.tasks.retain_mut(|(start, task)| {
+            if let Some(chunk) = check_ready(task) {
+                self.counts[*start..*start + chunk.len()].copy_from_slice(&chunk);
+                false
+            } else {
+                true
+            }
+        });
+
+        let pool = AsyncComputeTaskPool::get();
+        let limit = pool.thread_num().clamp(1, 4);
+        let chunk_size = config.vertices_per_task(self.satellites.len());
+        for _ in 0..config.chunks_per_frame.max(1) {
+            if self.next_vertex == surface.len() || self.tasks.len() >= limit {
+                break;
+            }
+            let start = self.next_vertex;
+            let end = start.saturating_add(chunk_size).min(surface.len());
+            let vertices = Arc::clone(surface);
+            let satellites = Arc::clone(&self.satellites);
+            let task = pool.spawn(async move { count_chunk(&vertices[start..end], &satellites) });
+            self.tasks.push((start, task));
+            self.next_vertex = end;
+        }
+        self.next_vertex == surface.len() && self.tasks.is_empty()
+    }
+}
+
+/// Nearby mesh vertices share a conservative horizon test. The corner of
+/// their bounding box furthest along a satellite's direction maximizes the
+/// dot product. If that corner fails, every vertex in the block fails.
+/// Keep the original double-precision tests for all remaining candidates.
+fn count_chunk(surface: &[DVec3], satellites: &[DVec3]) -> Vec<u32> {
+    const BLOCK: usize = 24;
+    let mut counts = Vec::with_capacity(surface.len());
+    let mut candidates = Vec::new();
+    for block in surface.chunks(BLOCK) {
+        let subset = if satellites.len() <= BLOCK {
+            satellites
+        } else {
+            let (min, max) = block
+                .iter()
+                .fold((block[0], block[0]), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+            candidates.clear();
+            candidates.extend(satellites.iter().copied().filter(|&sat| {
+                let corner = DVec3::select(sat.cmpge(DVec3::ZERO), max, min);
+                hemisphere_prefilter_ecef_dvec(corner, sat, EARTH_RADIUS_KM_F64)
+            }));
+            &candidates
+        };
+        counts.extend(
+            block
+                .iter()
+                .map(|point| count_visible_satellites(point, subset, EARTH_RADIUS_KM_F64)),
+        );
+    }
+    counts
+}
+
 pub struct HeatmapPlugin;
 
 impl Plugin for HeatmapPlugin {
@@ -122,203 +178,133 @@ impl Plugin for HeatmapPlugin {
                 (
                     initialize_heatmap_system,
                     update_heatmap_system.after(propagate_satellites_system),
-                    toggle_heatmap_visibility,
                 )
                     .chain(),
             );
     }
 }
 
-/// Initialize heatmap system when Earth mesh handle becomes available
 fn initialize_heatmap_system(
-    earth_mesh_handle: Option<Res<EarthMeshHandle>>,
+    earth_mesh: Option<Res<EarthMeshHandle>>,
     mut state: ResMut<HeatmapState>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut commands: Commands,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    if let Some(handle_res) = earth_mesh_handle
-        && state.earth_mesh_handle.is_none()
-    {
-        state.earth_mesh_handle = Some(handle_res.handle.clone());
-
-        // Initialize vertex buffers based on mesh
-        if let Some(mesh) = meshes.get(&handle_res.handle)
-            && let Some(positions) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)
-        {
-            let vertex_count = positions.len();
-            state.vertex_counts.resize(vertex_count, 0);
-            state
-                .color_buffer
-                .resize(vertex_count, [0.0, 0.0, 0.0, 0.0]);
-
-            // Create a separate heatmap overlay entity with its own mesh copy
-            let overlay_mesh_handle = create_heatmap_overlay(
-                &mut commands,
-                &mut materials,
-                &mut meshes,
-                &handle_res.handle,
-            );
-            state.earth_mesh_handle = Some(overlay_mesh_handle);
-        }
+    if !state.surface.is_empty() {
+        return;
     }
-}
-
-/// Create a separate heatmap overlay entity with its own mesh copy
-fn create_heatmap_overlay(
-    commands: &mut Commands,
-    materials: &mut ResMut<Assets<StandardMaterial>>,
-    meshes: &mut ResMut<Assets<Mesh>>,
-    original_mesh_handle: &Handle<Mesh>,
-) -> Handle<Mesh> {
-    // Clone the original mesh to create a separate mesh for the heatmap
-    let overlay_mesh = if let Some(original_mesh) = meshes.get(original_mesh_handle) {
-        let mut cloned_mesh = original_mesh.clone();
-
-        // Initialize with transparent vertex colors
-        if let Some(positions) = cloned_mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
-            let vertex_count = positions.len();
-            let transparent_colors: Vec<[f32; 4]> = vec![[0.0, 0.0, 0.0, 0.0]; vertex_count];
-            cloned_mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, transparent_colors);
-        }
-
-        cloned_mesh
-    } else {
-        // Fallback if original mesh not found
-        return original_mesh_handle.clone();
+    let Some(earth) = earth_mesh.and_then(|source| meshes.get(&source.handle)) else {
+        return;
     };
+    let Some(VertexAttributeValues::Float32x3(vertices)) =
+        earth.attribute(Mesh::ATTRIBUTE_POSITION)
+    else {
+        return;
+    };
+    if vertices.is_empty() {
+        return;
+    }
 
-    let overlay_mesh_handle = meshes.add(overlay_mesh);
-
-    // Create a transparent material that will show vertex colors
-    let heatmap_material = materials.add(StandardMaterial {
-        base_color: Color::WHITE.with_alpha(0.0), // Start completely transparent
+    state.surface = vertices
+        .iter()
+        .map(|&pos| surface_point_ecef_km(Vec3::from(pos)))
+        .collect();
+    let mut overlay = earth.clone();
+    overlay.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[0.0; 4]; vertices.len()]);
+    let material = StandardMaterial {
         alpha_mode: AlphaMode::Blend,
-        unlit: true, // No lighting calculations, pure vertex colors
+        unlit: true,
         ..default()
-    });
-
+    };
     commands.spawn((
-        Mesh3d(overlay_mesh_handle.clone()),
-        MeshMaterial3d(heatmap_material),
-        Transform::from_xyz(0.0, 0.0, 0.0).with_scale(Vec3::splat(1.001)), // Slightly larger to sit on top
-        // Keep this from affecting the scene when heatmap is disabled.
+        Mesh3d(meshes.add(overlay)),
+        MeshMaterial3d(materials.add(material)),
+        Transform::from_scale(Vec3::splat(1.001)),
         Visibility::Hidden,
-        HeatmapOverlay, // Mark this entity as the heatmap overlay
+        HeatmapOverlay,
     ));
-
-    overlay_mesh_handle
 }
 
-/// Update the overlay from a snapshot of valid positions.
+type NewInputs<'w, 's> = Query<
+    'w,
+    's,
+    (),
+    (
+        With<Satellite>,
+        Or<(Added<WorldEcefKm>, Changed<Propagator>)>,
+    ),
+>;
+
 fn update_heatmap_system(
     config: Res<HeatmapConfig>,
     mut state: ResMut<HeatmapState>,
     clock: Res<SimulationTime>,
-    mut last_utc: Local<Option<chrono::DateTime<chrono::Utc>>>,
-    params: HeatmapParams,
+    satellites: Query<&WorldEcefKm, With<Satellite>>,
+    new_inputs: NewInputs<'_, '_>,
+    mut overlay: Query<(&Mesh3d, &mut Visibility), With<HeatmapOverlay>>,
+    mut meshes: ResMut<Assets<Mesh>>,
 ) {
-    let HeatmapParams {
-        mut meshes,
-        mut materials,
-        satellite_query,
-        new_errors,
-        heatmap_query,
-    } = params;
-
-    if !config.enabled {
-        state.pending_task = None;
-        return;
-    }
-
-    if state.earth_mesh_handle.is_none() {
-        return;
-    }
-
-    // Get the heatmap overlay entity
-    let Ok((mesh3d, material3d)) = heatmap_query.single() else {
-        warn!("Heatmap overlay entity not found!");
+    let Ok((mesh, mut visibility)) = overlay.single_mut() else {
         return;
     };
-
-    let mut mesh = match meshes.get_mut(&mesh3d.0) {
-        Some(mesh) => mesh,
-        None => return,
+    let count = if config.enabled {
+        satellites.iter().len()
+    } else {
+        0
     };
-
-    // Cache vertex positions on first run
-    if !state.positions_cached
-        && let Some(bevy::mesh::VertexAttributeValues::Float32x3(positions)) =
-            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
-    {
-        state.vertex_positions = positions.iter().map(|&pos| Vec3::from(pos)).collect();
-        state.positions_cached = true;
-    }
-
-    if state.vertex_positions.is_empty() {
-        return;
-    }
-
-    // Collect current satellite positions in ECEF
-    let satellite_positions_ecef: Vec<DVec3> = collect_satellite_positions_ecef(&satellite_query);
-
-    // A task started before a rewind or propagation failure must never
-    // republish the old positions, even when other satellites remain valid.
-    let rewound = last_utc
+    let state = &mut *state;
+    let rewound = state
+        .last_utc
         .replace(clock.current_utc)
         .is_some_and(|t| t > clock.current_utc);
-    let invalidated = rewound || !new_errors.is_empty();
-    if invalidated || satellite_positions_ecef.is_empty() {
-        state.pending_task = None;
-        state.vertex_counts.fill(0);
-        clear_vertex_colors(&mut mesh);
+    // Count changes catch removals and failures. Added positions also catch
+    // equal-size replacements and recovery in the same frame as a removal.
+    if count != state.satellite_count || rewound || (count > 0 && !new_inputs.is_empty()) {
+        state.pending = None;
+        state.published_utc = None;
+        state.vertex_counts.clear();
+        state.last_started = None;
+        state.satellite_count = count;
+        *visibility = Visibility::Hidden;
     }
-    if satellite_positions_ecef.is_empty() {
+    if count == 0 {
         return;
     }
 
-    // Spawn new async task if ready
-    if state.pending_task.is_none()
-        && (invalidated
-            || state.last_update_instant.elapsed().as_secs_f32() >= config.update_period_s)
+    if state.pending.is_none()
+        && state
+            .last_started
+            .is_none_or(|start| start.elapsed().as_secs_f32() >= config.update_period_s)
     {
-        let positions = state.vertex_positions.clone();
-        let satellites = satellite_positions_ecef;
-
-        let task = ComputeTaskPool::get().spawn(async move {
-            let mut counts = vec![0u32; positions.len()];
-            for (i, vertex_pos) in positions.iter().enumerate() {
-                let surface_point_ecef = surface_point_ecef_km(*vertex_pos);
-                counts[i] =
-                    count_visible_satellites(&surface_point_ecef, &satellites, EARTH_RADIUS_KM_F64);
-            }
-            counts
-        });
-
-        state.pending_task = Some(task);
-        state.last_update_instant = Instant::now();
+        let snapshot = satellites.iter().map(|p| p.0).collect();
+        state.pending = Some(Snapshot::new(
+            clock.current_utc,
+            snapshot,
+            state.surface.len(),
+        ));
+        state.last_started = Some(Instant::now());
     }
 
-    // Poll task completion
-    if let Some(task) = state.pending_task.take() {
-        if task.is_finished() {
-            let counts = block_on(task);
-            state.vertex_counts = counts;
-            let counts = state.vertex_counts.clone();
-
-            apply_colors_to_mesh(
-                &mut mesh,
-                &counts,
-                &config,
-                state.color_buffer.as_mut_slice(),
-            );
-
-            if let Some(mut material) = materials.get_mut(&material3d.0) {
-                material.base_color.set_alpha(1.0);
-            }
+    let mut ready = false;
+    if let Some(mut job) = state.pending.take() {
+        if job.advance(&state.surface, &config) {
+            state.published_utc = Some(job.utc);
+            state.vertex_counts = job.counts;
+            ready = true;
         } else {
-            state.pending_task = Some(task);
+            state.pending = Some(job);
         }
+    }
+
+    // No mutable mesh access between publications. A mutable borrow alone
+    // can mark the entire overlay for upload to the render world.
+    if (ready || config.is_changed())
+        && !state.vertex_counts.is_empty()
+        && let Some(mut mesh) = meshes.get_mut(&mesh.0)
+    {
+        apply_colors_to_mesh(&mut mesh, &state.vertex_counts, &config);
+        visibility.set_if_neq(Visibility::Visible);
     }
 }
 
@@ -326,16 +312,6 @@ fn update_heatmap_system(
 // makes even an unobstructed ray appear to intersect Earth near its origin.
 fn surface_point_ecef_km(vertex: Vec3) -> DVec3 {
     bevy_to_ecef_km(vertex).normalize() * EARTH_RADIUS_KM_F64
-}
-
-/// Collect satellite positions in ECEF coordinates
-fn collect_satellite_positions_ecef(
-    satellite_query: &Query<&WorldEcefKm, With<Satellite>>,
-) -> Vec<DVec3> {
-    satellite_query
-        .iter()
-        .map(|world_ecef| world_ecef.0)
-        .collect()
 }
 
 /// Count visible satellites from a given surface point
@@ -360,16 +336,12 @@ fn count_visible_satellites(
     visible_count
 }
 
-/// Apply computed colors to mesh vertex colors
-fn apply_colors_to_mesh(
-    mesh: &mut Mesh,
-    vertex_counts: &[u32],
-    config: &HeatmapConfig,
-    color_buffer: &mut [[f32; 4]],
-) {
-    if vertex_counts.is_empty() {
+fn apply_colors_to_mesh(mesh: &mut Mesh, vertex_counts: &[u32], config: &HeatmapConfig) {
+    let Some(VertexAttributeValues::Float32x4(color_buffer)) =
+        mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR)
+    else {
         return;
-    }
+    };
 
     // Determine normalization range
     let (min_count, max_count) = match config.range_mode {
@@ -398,57 +370,6 @@ fn apply_colors_to_mesh(
             color_buffer[i] = color;
         }
     }
-
-    // Apply colors to mesh in place when possible
-    if let Some(bevy::mesh::VertexAttributeValues::Float32x4(colors)) =
-        mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR)
-    {
-        for (dst, src) in colors.iter_mut().zip(color_buffer.iter()) {
-            *dst = *src;
-        }
-    } else {
-        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, color_buffer.to_vec());
-    }
-}
-
-/// Toggle heatmap overlay visibility based on config
-fn toggle_heatmap_visibility(
-    config: Res<HeatmapConfig>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut heatmap_query: Query<
-        (&Mesh3d, &MeshMaterial3d<StandardMaterial>, &mut Visibility),
-        With<HeatmapOverlay>,
-    >,
-) {
-    if config.is_changed()
-        && let Ok((mesh3d, material3d, mut visibility)) = heatmap_query.single_mut()
-        && let Some(mut material) = materials.get_mut(&material3d.0)
-    {
-        if config.enabled {
-            *visibility = Visibility::Visible;
-            // Enable heatmap - make material visible
-            material.base_color.set_alpha(1.0);
-        } else {
-            *visibility = Visibility::Hidden;
-            // Disable heatmap - hide completely
-            material.base_color.set_alpha(0.0);
-
-            // Also clear vertex colors to prevent lingering effects
-            if let Some(mut mesh) = meshes.get_mut(&mesh3d.0) {
-                clear_vertex_colors(&mut mesh);
-            }
-        }
-    }
-}
-
-/// Clear all vertex colors from a mesh (set to transparent)
-fn clear_vertex_colors(mesh: &mut Mesh) {
-    if let Some(positions) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
-        let vertex_count = positions.len();
-        let transparent_colors: Vec<[f32; 4]> = vec![[0.0, 0.0, 0.0, 0.0]; vertex_count];
-        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, transparent_colors);
-    }
 }
 
 #[cfg(test)]
@@ -475,5 +396,147 @@ mod tests {
             assert_eq!(count_visible_satellites(&surface, &[above], radius), 1);
             assert_eq!(count_visible_satellites(&surface, &[below], radius), 0);
         }
+    }
+
+    #[test]
+    fn block_culling_matches_the_serial_visibility_test() {
+        let surface: Vec<_> = (-110..=110)
+            .map(|i| {
+                let (s, c) = (i as f64 * 0.03).sin_cos();
+                DVec3::new(c, s, s * 0.7).normalize() * EARTH_RADIUS_KM_F64
+            })
+            .collect();
+        let mut satellites: Vec<_> = (0..147)
+            .map(|i| {
+                let (s, c) = (i as f64 * 0.43).sin_cos();
+                DVec3::new(s, c, (i as f64).sin()).normalize() * (6750.0 + (i % 7) as f64 * 350.0)
+            })
+            .collect();
+        // Include an exact tangent and points just either side of the horizon.
+        for x in [0.0, -1e-7, 1e-7] {
+            satellites.push(DVec3::new(EARTH_RADIUS_KM_F64 + x, 3000.0, 0.0));
+        }
+        let expected: Vec<_> = surface
+            .iter()
+            .map(|point| count_visible_satellites(point, &satellites, EARTH_RADIUS_KM_F64))
+            .collect();
+        assert_eq!(count_chunk(&surface, &satellites), expected);
+    }
+
+    fn heatmap_app() -> App {
+        let mut app = App::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let handle = meshes.add(Sphere::new(6371.0).mesh().uv(32, 16));
+        app.add_plugins((bevy::app::TaskPoolPlugin::default(), HeatmapPlugin))
+            .insert_resource(meshes)
+            .init_resource::<Assets<StandardMaterial>>()
+            .insert_resource(EarthMeshHandle { handle })
+            .insert_resource(SimulationTime {
+                current_utc: DateTime::UNIX_EPOCH,
+                time_scale: 1.0,
+            })
+            .insert_resource(HeatmapConfig {
+                enabled: true,
+                update_period_s: 60.0,
+                chunk_size: 1,
+                chunks_per_frame: 1,
+                ..default()
+            });
+        app
+    }
+
+    #[test]
+    fn single_satellite_fits_in_one_task_and_large_groups_use_the_base_size() {
+        let config = HeatmapConfig::default();
+        assert!(config.vertices_per_task(1) >= 65_341);
+        assert_eq!(config.vertices_per_task(11_160), config.chunk_size);
+    }
+
+    #[test]
+    fn motion_during_chunking_cannot_mix_epochs_or_publish_partial_counts() {
+        let mut app = heatmap_app();
+        let original = DVec3::X * 7000.0;
+        let sat = app
+            .world_mut()
+            .spawn((Satellite, WorldEcefKm(original)))
+            .id();
+        app.update();
+        let state = app.world().resource::<HeatmapState>();
+        let expected: Vec<_> = state
+            .surface
+            .iter()
+            .map(|point| count_visible_satellites(point, &[original], EARTH_RADIUS_KM_F64))
+            .collect();
+        assert!(expected.contains(&1));
+
+        app.world_mut().get_mut::<WorldEcefKm>(sat).unwrap().0 = -original;
+        app.world_mut().resource_mut::<SimulationTime>().current_utc +=
+            chrono::Duration::minutes(5);
+        let mut submitted = 0;
+        let start = Instant::now();
+        while let Some(job) = app.world().resource::<HeatmapState>().pending.as_ref() {
+            assert!(job.next_vertex <= submitted + 64);
+            assert!(job.tasks.len() <= 4);
+            assert!(
+                app.world()
+                    .resource::<HeatmapState>()
+                    .vertex_counts
+                    .is_empty()
+            );
+            submitted = job.next_vertex;
+            assert!(start.elapsed().as_secs() < 10, "heatmap failed to finish");
+            std::thread::yield_now();
+            app.update();
+        }
+        let state = app.world().resource::<HeatmapState>();
+        assert_eq!(state.vertex_counts, expected);
+        assert_eq!(state.published_utc, Some(DateTime::UNIX_EPOCH));
+    }
+
+    #[test]
+    fn replacing_rewinding_clearing_and_disabling_discard_old_work() {
+        let mut app = heatmap_app();
+        let old = app
+            .world_mut()
+            .spawn((Satellite, WorldEcefKm(DVec3::X * 7000.0)))
+            .id();
+        app.update();
+        app.world_mut().despawn(old);
+        let new_position = DVec3::Y * 7000.0;
+        let new = app
+            .world_mut()
+            .spawn((Satellite, WorldEcefKm(new_position)))
+            .id();
+        app.update();
+        let job = app
+            .world()
+            .resource::<HeatmapState>()
+            .pending
+            .as_ref()
+            .unwrap();
+        assert_eq!(&*job.satellites, &[new_position]);
+        let past = DateTime::UNIX_EPOCH - chrono::Duration::days(1);
+        app.world_mut().resource_mut::<SimulationTime>().current_utc = past;
+        app.update();
+        let job = app
+            .world()
+            .resource::<HeatmapState>()
+            .pending
+            .as_ref()
+            .unwrap();
+        assert_eq!(job.utc, past);
+        assert_eq!(job.next_vertex, 64);
+
+        app.world_mut().resource_mut::<HeatmapConfig>().enabled = false;
+        app.update();
+        assert!(app.world().resource::<HeatmapState>().pending.is_none());
+        app.world_mut().resource_mut::<HeatmapConfig>().enabled = true;
+        app.update();
+        assert!(app.world().resource::<HeatmapState>().pending.is_some());
+        app.world_mut().despawn(new);
+        app.update();
+        let state = app.world().resource::<HeatmapState>();
+        assert!(state.pending.is_none());
+        assert!(state.vertex_counts.is_empty());
     }
 }

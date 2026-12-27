@@ -28,7 +28,10 @@ use bevy::scene::EntityCommandsSceneExt;
 use bevy::text::{FontSize, FontSource, FontWeight, TextColor, TextLayout};
 use bevy::ui::UiSystems;
 use bevy::ui::auto_directional_navigation::{AutoDirectionalNavigation, AutoDirectionalNavigator};
-use bevy::ui::{BackgroundGradient, Checked, Gradient, IsDefaultUiCamera, RelativeCursorPosition};
+use bevy::ui::{
+    BackgroundGradient, Checked, Gradient, InteractionDisabled, IsDefaultUiCamera,
+    RelativeCursorPosition,
+};
 use bevy::ui_widgets::{
     Activate, Button as UiWidgetButton, Slider, SliderPrecision, SliderRange, SliderStep,
     SliderValue, ValueChange, checkbox_self_update, slider_self_update,
@@ -56,6 +59,9 @@ use crate::visualization::{
     ArrowConfig, GroundTrackConfig, GroundTrackGizmoConfig, HeatmapConfig, RangeMode,
 };
 
+mod satellite_list;
+use satellite_list::{SatelliteList, update_satellite_list};
+
 /// Configuration bundle to reduce parameter count
 #[derive(Resource, Default)]
 pub struct UiConfigBundle {
@@ -74,7 +80,6 @@ struct UiEntities {
     right_panel: Entity,
     top_panel: Entity,
     bottom_panel: Entity,
-    satellite_list: Entity,
     launch_list: Entity,
     event_list: Entity,
 }
@@ -90,9 +95,6 @@ struct TopPanel;
 
 #[derive(Component)]
 struct BottomPanel;
-
-#[derive(Component)]
-struct SatelliteList;
 
 #[derive(Component)]
 struct LaunchList;
@@ -483,8 +485,6 @@ const TOP_PANEL_HEIGHT_PX: f32 = 52.0;
 const BOTTOM_PANEL_HEIGHT_PX: f32 = 32.0;
 const GRID_LINE: Color = Color::srgba(0.1, 0.6, 0.7, 0.10);
 const GRID_STEPS: [f32; 9] = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 90.0];
-const SATELLITE_LIST_NAME_CHAR_PX: f32 = 7.0;
-const SATELLITE_LIST_FIXED_WIDTH_PX: f32 = 316.0;
 
 #[derive(Clone, Copy)]
 enum Edge {
@@ -562,6 +562,13 @@ type PropagatorChangeQuery<'w, 's> =
 type GroupUrlChangeQuery<'w, 's> =
     Query<'w, 's, (), Or<(Added<SatelliteGroupUrl>, Changed<SatelliteGroupUrl>)>>;
 
+type CheckboxState = (
+    Entity,
+    &'static CheckboxBinding,
+    Has<Checked>,
+    Has<InteractionDisabled>,
+);
+
 #[derive(SystemParam)]
 struct SyncWidgetStateParams<'w, 's> {
     ui_state: Res<'w, UIState>,
@@ -575,19 +582,16 @@ struct SyncWidgetStateParams<'w, 's> {
     sim_time: Res<'w, crate::orbital::SimulationTime>,
     right_ui: Res<'w, RightPanelUI>,
     _launch_ui: Res<'w, LaunchLibraryUiState>,
-    checkboxes: Query<'w, 's, (Entity, &'static CheckboxBinding, Option<&'static Checked>)>,
+    checkboxes: Query<'w, 's, CheckboxState>,
     range_modes: Query<'w, 's, (Entity, &'static RangeModeBinding, Option<&'static Checked>)>,
     group_choices: Query<'w, 's, (Entity, &'static GroupChoice, Option<&'static Checked>)>,
     sliders: Query<'w, 's, (Entity, &'static SliderBinding), With<SliderValue>>,
     slider_values: Query<'w, 's, &'static SliderValue>,
-    satellite_toggles: Query<'w, 's, (Entity, &'static SatelliteToggle, Option<&'static Checked>)>,
     focus_toggle_texts: Query<'w, 's, &'static mut bevy::ui::widget::Text, With<FocusToggleText>>,
     commands: Commands<'w, 's>,
     // ECS query for satellite flags and components
-    satellites:
-        Query<'w, 's, (&'static SatelliteFlags, Option<&'static Propagator>), With<Satellite>>,
+    satellites: Query<'w, 's, &'static SatelliteFlags, (With<Satellite>, With<Propagator>)>,
     norad_index: Res<'w, NoradIndex>,
-    sat_flags: Query<'w, 's, &'static SatelliteFlags, With<Satellite>>,
     flags_changed: Query<'w, 's, (), Changed<SatelliteFlags>>,
     propagator_added_or_changed: PropagatorChangeQuery<'w, 's>,
     removed_propagators: RemovedComponents<'w, 's, Propagator>,
@@ -649,7 +653,6 @@ impl Plugin for UiSystemsPlugin {
                     update_launch_library_texts,
                     update_launch_library_popup,
                     update_text_input_display,
-                    update_satellite_list_panel_width,
                 ),
             )
             .add_systems(
@@ -662,7 +665,9 @@ impl Plugin for UiSystemsPlugin {
                     navigate_focus_with_arrows,
                     // IMPORTANT: this despawns/spawns UI entities; it must run after any system
                     // that might queue commands targeting the current list rows.
-                    update_satellite_list.after(crate::satellite::propagate_satellites_system),
+                    update_satellite_list
+                        .after(scroll_right_panel_on_wheel)
+                        .after(crate::satellite::propagate_satellites_system),
                     update_launch_library_lists,
                     manage_color_picker_system,
                     update_group_list_visuals,
@@ -1346,7 +1351,6 @@ fn setup_ui(
     });
 
     // Right panel contents
-    let mut satellite_list = Entity::PLACEHOLDER;
 
     commands.entity(right_panel).with_children(|parent| {
         parent.spawn((
@@ -1879,7 +1883,7 @@ fn setup_ui(
 
                             spawn_labeled_slider(
                                 section,
-                                "Chunk size",
+                                "Base chunk size",
                                 SliderBinding::HeatmapChunkSize,
                                 500.0,
                                 5000.0,
@@ -1959,132 +1963,8 @@ fn setup_ui(
                             parent,
                             "Satellites List",
                             false,
-                            |section| {
-                            // Header Row
-                            section
-                                .spawn((
-                                    Node {
-                                        flex_direction: FlexDirection::Row,
-                                        align_items: AlignItems::Center,
-                                        column_gap: Val::Px(6.0),
-                                        padding: UiRect::horizontal(Val::Px(4.0)),
-                                        width: Val::Percent(100.0),
-                                        min_width: Val::Px(0.0),
-                                        ..default()
-                                    },
-                                    ThemedText,
-                                ))
-                                .with_children(|header| {
-                                    header.spawn((
-                                        bevy::ui::widget::Text::new("NORAD"),
-                                        ThemedText,
-                                        Node {
-                                            width: Val::Px(90.0),
-                                            ..default()
-                                        },
-                                        TextFont {
-                                            font_size: FontSize::Px(11.0),
-                                            ..default()
-                                        },
-                                    ));
-                                    header.spawn((
-                                        bevy::ui::widget::Text::new("Name"),
-                                        ThemedText,
-                                        Node {
-                                            flex_grow: 1.0,
-                                            min_width: Val::Px(0.0),
-                                            ..default()
-                                        },
-                                        TextFont {
-                                            font_size: FontSize::Px(11.0),
-                                            ..default()
-                                        },
-                                    ));
-                                    header.spawn((
-                                        bevy::ui::widget::Text::new("Status"),
-                                        ThemedText,
-                                        Node {
-                                            width: Val::Px(60.0),
-                                            ..default()
-                                        },
-                                        TextFont {
-                                            font_size: FontSize::Px(11.0),
-                                            ..default()
-                                        },
-                                    ));
-                                    header.spawn((
-                                        bevy::ui::widget::Text::new("G.T."),
-                                        ThemedText,
-                                        Node {
-                                            width: Val::Px(24.0),
-                                            justify_content: JustifyContent::Center,
-                                            ..default()
-                                        },
-                                        TextFont {
-                                            font_size: FontSize::Px(11.0),
-                                            ..default()
-                                        },
-                                    ));
-                                    header.spawn((
-                                        bevy::ui::widget::Text::new("Trail"),
-                                        ThemedText,
-                                        Node {
-                                            width: Val::Px(24.0),
-                                            justify_content: JustifyContent::Center,
-                                            ..default()
-                                        },
-                                        TextFont {
-                                            font_size: FontSize::Px(11.0),
-                                            ..default()
-                                        },
-                                    ));
-                                    // Spacer for X button
-                                    header.spawn(Node {
-                                        width: Val::Px(28.0),
-                                        ..default()
-                                    });
-                                });
-
-                            section
-                                .spawn((
-                                    Node {
-                                        flex_direction: FlexDirection::Row,
-                                        column_gap: Val::Px(6.0),
-                                        height: Val::Px(240.0),
-                                        width: Val::Percent(100.0),
-                                        min_width: Val::Px(0.0),
-                                        ..default()
-                                    },
-                                    ThemedText,
-                                ))
-                                .with_children(|container| {
-                                    let list_entity = container
-                                        .spawn((
-                                            Node {
-                                                flex_direction: FlexDirection::Column,
-                                                row_gap: Val::Px(2.0),
-                                                width: Val::Percent(100.0),
-                                                min_width: Val::Px(0.0),
-                                                height: Val::Px(240.0),
-                                                overflow: Overflow::scroll_y(),
-                                                padding: UiRect::all(Val::Px(4.0)),
-                                                ..default()
-                                            },
-                                            ScrollPosition::default(),
-                                            ThemedText,
-                                            SatelliteList,
-                                        ))
-                                        .id();
-
-                                    spawn_scrollbar(container, list_entity, 240.0);
-                                    satellite_list = list_entity;
-                                });
-                            },
+                            |section| satellite_list::spawn_list(section, ui_font.medium.clone()),
                         );
-                        parent
-                            .commands()
-                            .entity(satellite_list_section.body)
-                            .insert(SatellitesListSection);
                         parent
                             .commands()
                             .entity(satellite_list_section.body)
@@ -2148,7 +2028,6 @@ fn setup_ui(
         right_panel,
         top_panel,
         bottom_panel,
-        satellite_list,
         launch_list,
         event_list,
     });
@@ -3141,10 +3020,16 @@ fn apply_panel_layout(
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn scroll_right_panel_on_wheel(
     mut wheel_events: MessageReader<MouseWheel>,
     q_scroll: Query<&RelativeCursorPosition, With<RightPanelScroll>>,
     mut scroll_positions: Query<&mut ScrollPosition, With<RightPanelScroll>>,
+    mut lists: Query<
+        (&RelativeCursorPosition, &ComputedNode, &mut ScrollPosition),
+        (With<SatelliteList>, Without<RightPanelScroll>),
+    >,
+    state: Res<UIState>,
 ) {
     let mut delta: f32 = 0.0;
     for ev in wheel_events.read() {
@@ -3163,8 +3048,19 @@ fn scroll_right_panel_on_wheel(
         return;
     };
 
-    if !cursor.cursor_over {
+    if !state.show_right_panel || !cursor.cursor_over {
         return;
+    }
+
+    // Let the panel consume only the motion left over at the list boundary.
+    if let Ok((hover, node, mut scroll)) = lists.single_mut()
+        && hover.cursor_over
+        && !node.is_empty()
+    {
+        let limit = (node.content_size().y - node.size().y).max(0.0) * node.inverse_scale_factor();
+        let next = (scroll.0.y - delta).clamp(0.0, limit);
+        delta -= scroll.0.y - next;
+        scroll.0.y = next;
     }
 
     if let Ok(mut scroll) = scroll_positions.single_mut() {
@@ -3313,37 +3209,10 @@ fn update_time_display(
     }
 }
 
-fn desired_satellite_list_width(names: &Query<&SatelliteName, With<Satellite>>) -> f32 {
-    let mut max_chars = 0usize;
-    for name in names.iter() {
-        max_chars = max_chars.max(name.0.chars().count());
-    }
-    SATELLITE_LIST_FIXED_WIDTH_PX + (max_chars as f32 * SATELLITE_LIST_NAME_CHAR_PX)
-}
-
-fn update_satellite_list_panel_width(
-    names: Query<&SatelliteName, With<Satellite>>,
-    mut layout: ResMut<UiLayoutState>,
-    sections: Query<&Node, With<SatellitesListSection>>,
-) {
-    let Ok(node) = sections.single() else {
-        return;
-    };
-
-    if node.display != Display::Flex {
-        return;
-    }
-
-    let target = desired_satellite_list_width(&names)
-        .clamp(layout.right_panel_min_px, layout.right_panel_max_px);
-    if layout.right_panel_width_px < target {
-        layout.right_panel_width_px = target;
-    }
-}
-
 #[allow(clippy::type_complexity)]
 fn update_status_texts(
     satellites: Query<(), With<Satellite>>,
+    trails: Res<crate::satellite::TrailStats>,
     all_satellites: Query<(&NoradId, Option<&SatelliteName>, &SatelliteFlags), With<Satellite>>,
     norad_index: Res<NoradIndex>,
     mut texts: ParamSet<(
@@ -3356,7 +3225,12 @@ fn update_status_texts(
     fetch: Option<Res<FetchChannels>>,
 ) {
     for mut text in &mut texts.p0() {
-        text.0 = format!("Satellites: {}", satellites.iter().count());
+        let note = if trails.reduced {
+            " · Trails simplified"
+        } else {
+            ""
+        };
+        text.0 = format!("Satellites: {}{note}", satellites.iter().count());
     }
     for mut text in &mut texts.p1() {
         text.0 = if fetch.is_some() {
@@ -4023,293 +3897,11 @@ fn process_pending_add(
     right_ui.input.clear();
 }
 
-#[derive(Component)]
-struct SatelliteRow {
-    norad: u32,
-}
-
-#[derive(Component)]
-struct SatelliteRowRefs {
-    track_btn: Entity,
-    name_text: Entity,
-    status_text: Entity,
-    ground_track_chk: Entity,
-    trail_chk: Entity,
-}
-
-fn update_satellite_list(
-    sat_query: SatListQuery<'_, '_>,
-    selected: Res<SelectedSatellite>,
-    ui_entities: Res<UiEntities>,
-    row_query: Query<(Entity, &SatelliteRow, &SatelliteRowRefs)>,
-    mut texts: Query<(&mut bevy::ui::widget::Text, Option<&mut TextColor>)>,
-    children: Query<&Children>,
-    mut commands: Commands,
-) {
-    let mut existing_rows: std::collections::HashMap<u32, (Entity, &SatelliteRowRefs)> = row_query
-        .iter()
-        .map(|(e, r, refs)| (r.norad, (e, refs)))
-        .collect();
-
-    // Collect and sort by NORAD ID
-    let mut sat_data: Vec<_> = sat_query.iter().collect();
-    sat_data.sort_by_key(|(norad, ..)| norad.0);
-
-    let parent = ui_entities.satellite_list;
-
-    for (norad_id, name_opt, flags, propagator_opt, error_opt, tle_opt) in &sat_data {
-        let norad = norad_id.0;
-        let is_tracking = selected.tracking == Some(norad);
-        let (status_text, status_color) = if error_opt.is_some() {
-            ("Error", Color::srgb(1.0, 0.2, 0.2))
-        } else if propagator_opt.is_some() {
-            ("Ready", Color::srgb(0.2, 0.9, 0.2))
-        } else if tle_opt.is_some() {
-            ("TLE", Color::srgb(0.9, 0.9, 0.2))
-        } else {
-            ("Fetching", Color::srgb(0.7, 0.7, 0.7))
-        };
-
-        let name_str = name_opt.map(|n| n.0.as_str()).unwrap_or("Unnamed");
-
-        if let Some((_, refs)) = existing_rows.remove(&norad) {
-            // Find and update track button text
-            if let Ok(btn_children) = children.get(refs.track_btn) {
-                for child in btn_children.iter() {
-                    if let Ok((mut text, _)) = texts.get_mut(child) {
-                        let label = if is_tracking {
-                            format!("> {norad}")
-                        } else {
-                            norad.to_string()
-                        };
-                        if text.0 != label {
-                            text.0 = label;
-                        }
-                    }
-                }
-            }
-
-            if let Ok((mut text, _)) = texts.get_mut(refs.name_text)
-                && text.0 != name_str
-            {
-                text.0 = name_str.to_string();
-            }
-
-            if let Ok((mut text, mut color_opt)) = texts.get_mut(refs.status_text) {
-                if text.0 != status_text {
-                    text.0 = status_text.to_string();
-                }
-                if let Some(ref mut color) = color_opt {
-                    color.0 = status_color;
-                }
-            }
-
-            if flags.show_ground_track {
-                commands.entity(refs.ground_track_chk).insert(Checked);
-            } else {
-                commands.entity(refs.ground_track_chk).remove::<Checked>();
-            }
-
-            if flags.show_trail {
-                commands.entity(refs.trail_chk).insert(Checked);
-            } else {
-                commands.entity(refs.trail_chk).remove::<Checked>();
-            }
-        } else {
-            commands.entity(parent).with_children(|parent| {
-                spawn_satellite_row(
-                    parent,
-                    norad,
-                    name_str,
-                    flags,
-                    is_tracking,
-                    status_text,
-                    status_color,
-                );
-            });
-        }
-    }
-
-    // Remove remaining rows
-    for (_, (entity, _)) in existing_rows {
-        commands.entity(entity).despawn_children();
-        commands.entity(entity).despawn();
-    }
-}
-
-fn spawn_satellite_row(
-    parent: &mut ChildSpawnerCommands,
-    norad: u32,
-    name: &str,
-    flags: &SatelliteFlags,
-    is_tracking: bool,
-    status_text: &str,
-    status_color: Color,
-) {
-    let mut track_btn = Entity::PLACEHOLDER;
-    let mut name_text = Entity::PLACEHOLDER;
-    let mut status_text_entity = Entity::PLACEHOLDER;
-    let mut ground_track_chk = Entity::PLACEHOLDER;
-    let mut trail_chk = Entity::PLACEHOLDER;
-
-    parent
-        .spawn((
-            SatelliteRow { norad },
-            Node {
-                flex_direction: FlexDirection::Row,
-                align_items: AlignItems::Center,
-                column_gap: Val::Px(6.0),
-                width: Val::Percent(100.0),
-                ..default()
-            },
-            Pickable::IGNORE,
-            ThemedText,
-        ))
-        .with_children(|row| {
-            let label = if is_tracking {
-                format!("> {norad}")
-            } else {
-                norad.to_string()
-            };
-
-            track_btn = spawn_feathers_button(
-                row,
-                if is_tracking {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Normal
-                },
-                (
-                    SatelliteActionButton {
-                        norad,
-                        action: SatelliteAction::Track,
-                    },
-                    AutoDirectionalNavigation::default(),
-                ),
-                (
-                    bevy::ui::widget::Text::new(label),
-                    ThemedText,
-                    TextFont {
-                        font_size: FontSize::Px(12.0),
-                        ..default()
-                    },
-                ),
-            );
-            row.commands().entity(track_btn).insert(Node {
-                width: Val::Px(90.0),
-                flex_grow: 0.0,
-                ..default()
-            });
-
-            name_text = row
-                .spawn((
-                    bevy::ui::widget::Text::new(name),
-                    ThemedText,
-                    Node {
-                        flex_grow: 1.0,
-                        min_width: Val::Px(0.0),
-                        ..default()
-                    },
-                ))
-                .id();
-
-            status_text_entity = row
-                .spawn((
-                    bevy::ui::widget::Text::new(status_text),
-                    ThemedText,
-                    TextColor(status_color),
-                    Node {
-                        min_width: Val::Px(60.0),
-                        ..default()
-                    },
-                ))
-                .id();
-
-            // Ground Track Checkbox Container
-            row.spawn(Node {
-                width: Val::Px(24.0),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                ..default()
-            })
-            .with_children(|container| {
-                let cb = spawn_feathers_checkbox(
-                    container,
-                    (
-                        SatelliteToggle {
-                            norad,
-                            kind: SatelliteToggleKind::GroundTrack,
-                        },
-                        AutoDirectionalNavigation::default(),
-                    ),
-                    (bevy::ui::widget::Text::new(""), ThemedText),
-                );
-                if flags.show_ground_track {
-                    container.commands().entity(cb).insert(Checked);
-                }
-                ground_track_chk = cb;
-            });
-
-            // Trail Checkbox Container
-            row.spawn(Node {
-                width: Val::Px(24.0),
-                justify_content: JustifyContent::Center,
-                align_items: AlignItems::Center,
-                ..default()
-            })
-            .with_children(|container| {
-                let cb = spawn_feathers_checkbox(
-                    container,
-                    (
-                        SatelliteToggle {
-                            norad,
-                            kind: SatelliteToggleKind::Trail,
-                        },
-                        AutoDirectionalNavigation::default(),
-                    ),
-                    (bevy::ui::widget::Text::new(""), ThemedText),
-                );
-                if flags.show_trail {
-                    container.commands().entity(cb).insert(Checked);
-                }
-                trail_chk = cb;
-            });
-
-            let remove_button = spawn_feathers_button(
-                row,
-                ButtonVariant::Normal,
-                (
-                    SatelliteActionButton {
-                        norad,
-                        action: SatelliteAction::Remove,
-                    },
-                    AutoDirectionalNavigation::default(),
-                ),
-                (
-                    bevy::ui::widget::Text::new("x"),
-                    ThemedText,
-                    TextFont {
-                        font_size: FontSize::Px(12.0),
-                        ..default()
-                    },
-                ),
-            );
-            row.commands().entity(remove_button).insert(Node {
-                width: Val::Px(28.0),
-                flex_grow: 0.0,
-                ..default()
-            });
-        })
-        .insert(SatelliteRowRefs {
-            track_btn,
-            name_text,
-            status_text: status_text_entity,
-            ground_track_chk,
-            trail_chk,
-        });
-}
-
 fn sync_widget_states(mut params: SyncWidgetStateParams<'_, '_>) {
+    let satellites_changed = params.norad_index.is_changed()
+        || !params.flags_changed.is_empty()
+        || !params.propagator_added_or_changed.is_empty()
+        || !params.removed_propagators.is_empty();
     if params.ui_state.is_changed()
         || params.arrows.is_changed()
         || params.config_bundle.is_changed()
@@ -4320,12 +3912,9 @@ fn sync_widget_states(mut params: SyncWidgetStateParams<'_, '_>) {
         || params.selected.is_changed()
         || params.sim_time.is_changed()
         || params.right_ui.is_changed()
-        || params.norad_index.is_changed()
-        || !params.flags_changed.is_empty()
-        || !params.propagator_added_or_changed.is_empty()
-        || !params.removed_propagators.is_empty()
+        || satellites_changed
     {
-        for (entity, binding, checked) in params.checkboxes {
+        for (entity, binding, checked, disabled) in params.checkboxes {
             let should_check = match binding {
                 CheckboxBinding::ShowAxes => params.ui_state.show_axes,
                 CheckboxBinding::ShowArrows => params.arrows.enabled,
@@ -4336,43 +3925,36 @@ fn sync_widget_states(mut params: SyncWidgetStateParams<'_, '_>) {
                 CheckboxBinding::GizmoShowCenterDot => {
                     params.config_bundle.gizmo_cfg.show_center_dot
                 }
-                CheckboxBinding::TrailsAll => {
-                    let satellites_with_propagator: Vec<(&SatelliteFlags, Option<&Propagator>)> =
+                CheckboxBinding::TrailsAll | CheckboxBinding::TracksAll => {
+                    if !satellites_changed {
+                        continue;
+                    }
+                    let empty = params.satellites.is_empty();
+                    if empty && !disabled {
+                        params.commands.entity(entity).insert(InteractionDisabled);
+                    } else if !empty && disabled {
                         params
-                            .satellites
-                            .iter()
-                            .filter(|(_, p)| p.is_some())
-                            .collect();
-                    !satellites_with_propagator.is_empty()
-                        && satellites_with_propagator
-                            .iter()
-                            .all(|(flags, _)| flags.show_trail)
-                }
-                CheckboxBinding::TracksAll => {
-                    let satellites_with_propagator: Vec<(&SatelliteFlags, Option<&Propagator>)> =
-                        params
-                            .satellites
-                            .iter()
-                            .filter(|(_, p)| p.is_some())
-                            .collect();
-                    !satellites_with_propagator.is_empty()
-                        && satellites_with_propagator
-                            .iter()
-                            .all(|(flags, _)| flags.show_ground_track)
+                            .commands
+                            .entity(entity)
+                            .remove::<InteractionDisabled>();
+                    }
+                    let trails = matches!(binding, CheckboxBinding::TrailsAll);
+                    !empty
+                        && params.satellites.iter().all(|flags| {
+                            if trails {
+                                flags.show_trail
+                            } else {
+                                flags.show_ground_track
+                            }
+                        })
                 }
                 CheckboxBinding::HeatmapEnabled => params.heatmap_cfg.enabled,
                 CheckboxBinding::AuroraOverlay => params.space_weather_cfg.aurora_enabled,
                 CheckboxBinding::LaunchPadMarkers => params.launch_library_cfg.show_pad_markers,
             };
 
-            match (should_check, checked.is_some()) {
-                (true, false) => {
-                    queue_set_checked(&mut params.commands, entity, true);
-                }
-                (false, true) => {
-                    queue_set_checked(&mut params.commands, entity, false);
-                }
-                _ => {}
+            if should_check != checked {
+                queue_set_checked(&mut params.commands, entity, should_check);
             }
         }
 
@@ -4444,26 +4026,6 @@ fn sync_widget_states(mut params: SyncWidgetStateParams<'_, '_>) {
                 }
             } else {
                 params.commands.entity(entity).insert(SliderValue(value));
-            }
-        }
-
-        for (entity, toggle, checked) in params.satellite_toggles {
-            if let Some(&sat_entity) = params.norad_index.map.get(&toggle.norad)
-                && let Ok(flags) = params.sat_flags.get(sat_entity)
-            {
-                let should_check = match toggle.kind {
-                    SatelliteToggleKind::GroundTrack => flags.show_ground_track,
-                    SatelliteToggleKind::Trail => flags.show_trail,
-                };
-                match (should_check, checked.is_some()) {
-                    (true, false) => {
-                        queue_set_checked(&mut params.commands, entity, true);
-                    }
-                    (false, true) => {
-                        queue_set_checked(&mut params.commands, entity, false);
-                    }
-                    _ => {}
-                }
             }
         }
 
@@ -4618,9 +4180,6 @@ fn handle_section_toggle(
     ev: On<Activate>,
     q_toggle: Query<&SectionToggle>,
     mut nodes: Query<&mut Node>,
-    sat_list_sections: Query<(), With<SatellitesListSection>>,
-    names: Query<&SatelliteName, With<Satellite>>,
-    mut layout: ResMut<UiLayoutState>,
 ) {
     let Ok(toggle) = q_toggle.get(ev.entity) else {
         return;
@@ -4632,14 +4191,6 @@ fn handle_section_toggle(
             _ => Display::None,
         };
         node.display = new_display;
-
-        if new_display == Display::Flex && sat_list_sections.contains(toggle.body) {
-            let target = desired_satellite_list_width(&names)
-                .clamp(layout.right_panel_min_px, layout.right_panel_max_px);
-            if layout.right_panel_width_px < target {
-                layout.right_panel_width_px = target;
-            }
-        }
     }
 }
 
