@@ -4,6 +4,7 @@ use crate::tle::TleData;
 use bevy::math::DVec3;
 use bevy::prelude::*;
 use chrono::{DateTime, Utc};
+use std::collections::VecDeque;
 
 /// Component marker for satellite entities
 #[derive(Component)]
@@ -49,11 +50,13 @@ pub struct SatelliteFlags {
 #[derive(Component, Default)]
 pub struct OrbitTrail {
     /// Historical positions with timestamps
-    pub history: Vec<TrailPoint>,
+    pub history: VecDeque<TrailPoint>,
+    /// Number of evenly spaced segments to draw this frame.
+    pub draw_segments: usize,
 }
 
 /// A single point in the orbit trail
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub struct TrailPoint {
     /// Position in canonical ECEF km
     pub position_ecef_km: DVec3,

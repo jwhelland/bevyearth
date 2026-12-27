@@ -27,9 +27,13 @@ impl Default for SimulationTime {
 }
 
 impl SimulationTime {
-    fn advance_by(&mut self, elapsed: RealDuration) {
+    pub(crate) fn scaled_duration(&self, elapsed: RealDuration) -> Duration {
         let scaled = elapsed.mul_f64(f64::from(self.time_scale.max(0.0)));
-        self.current_utc += Duration::from_std(scaled).expect("simulation step fits in chrono");
+        Duration::from_std(scaled).expect("simulation step fits in chrono")
+    }
+
+    fn advance_by(&mut self, elapsed: RealDuration) {
+        self.current_utc += self.scaled_duration(elapsed);
     }
 }
 

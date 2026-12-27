@@ -1,5 +1,6 @@
 //! Satellite systems for propagation and position updates
 
+use crate::camera::MainCamera;
 use crate::core::space::{EARTH_RADIUS_KM_F64, WorldEcefKm, ecef_to_bevy_km};
 use crate::orbital::{
     Dut1, SimulationTime, eci_to_ecef_km, gmst_rad_with_dut1, minutes_since_epoch,
@@ -8,11 +9,14 @@ use crate::satellite::components::{
     NoradId, OrbitTrail, PropagationError, Propagator, Satellite, SatelliteColor, SatelliteFlags,
     SatelliteGroupUrl, SatelliteName, TleComponent, TrailPoint,
 };
-use crate::satellite::resources::{GroupMaterialCache, GroupRegistry, SatelliteRenderAssets};
+use crate::satellite::resources::{
+    GroupMaterialCache, GroupRegistry, SatelliteRenderAssets, SelectedSatellite, TrailStats,
+};
 use bevy::color::LinearRgba;
 use bevy::math::DVec3;
 use bevy::picking::events::PointerClick;
 use bevy::prelude::*;
+use chrono::Duration;
 
 type PropagateQuery<'w, 's> = Query<
     'w,
@@ -40,11 +44,17 @@ type UnmaterializedQuery<'w, 's> = Query<
     (With<Satellite>, Without<Mesh3d>),
 >;
 
-type SatellitesWithoutTrailQuery<'w, 's> = Query<
+type TrailQuery<'w, 's> = Query<
     'w,
     's,
-    (Entity, &'static SatelliteFlags),
-    (With<Satellite>, With<WorldEcefKm>, Without<OrbitTrail>),
+    (
+        Entity,
+        &'static NoradId,
+        &'static SatelliteFlags,
+        &'static WorldEcefKm,
+        Option<&'static mut OrbitTrail>,
+    ),
+    With<Satellite>,
 >;
 
 fn emissive_scale(intensity: f32) -> f32 {
@@ -155,95 +165,183 @@ pub fn materialize_satellite_entities_system(
     }
 }
 
-/// System to update orbit trail history for satellites
-pub fn update_orbit_trails_system(
-    sim_time: Res<SimulationTime>,
-    config_bundle: Res<crate::ui::systems::UiConfigBundle>,
-    mut trail_query: Query<(&mut OrbitTrail, &WorldEcefKm, &SatelliteFlags), With<Satellite>>,
-    satellites_without_trail: SatellitesWithoutTrailQuery<'_, '_>,
-    mut commands: Commands,
-) {
-    let current_time = sim_time.current_utc;
+// About 20 MiB of point storage. Limit the drawing work separately.
+const TRAIL_POINT_BUDGET: usize = 512_000;
+const TRAIL_SEGMENT_BUDGET: usize = 160_000;
 
-    for (mut trail, world_ecef, flags) in &mut trail_query {
-        // Only update trail if it's enabled for this satellite
-        if !flags.show_trail {
-            // Clear trail if disabled
-            trail.history.clear();
-            continue;
-        }
-
-        // "Now" can rewind hours of accelerated time. Start a new trail
-        // immediately instead of waiting for the old timestamps to pass.
-        if trail
-            .history
-            .last()
-            .is_some_and(|last| last.timestamp > current_time)
-        {
-            trail.history.clear();
-        }
-
-        // Check if enough time has passed to add a new trail point
-        let should_add_point = trail.history.is_empty()
-            || trail.history.last().is_none_or(|last| {
-                current_time
-                    .signed_duration_since(last.timestamp)
-                    .num_milliseconds() as f32
-                    / 1000.0
-                    >= config_bundle.trail_cfg.update_interval_seconds
-            });
-
-        if should_add_point {
-            // Add new trail point
-            trail.history.push(TrailPoint {
-                position_ecef_km: world_ecef.0,
-                timestamp: current_time,
-            });
-        }
-
-        // Limit number of points to max 1000
-        if trail.history.len() > config_bundle.trail_cfg.max_points {
-            let excess = trail.history.len() - config_bundle.trail_cfg.max_points;
-            trail.history.drain(0..excess);
-        }
-    }
-
-    // Add OrbitTrail component to satellites that don't have it but need it
-    for (entity, flags) in satellites_without_trail.iter() {
-        if flags.show_trail {
-            commands.entity(entity).insert(OrbitTrail::default());
-        }
+fn trail_weight(camera: Option<Vec3>, position: DVec3) -> usize {
+    // Favor satellites closer to the camera than Earth's center. This changes
+    // render detail only, so moving the camera never reshapes stored history.
+    if camera
+        .is_some_and(|eye| eye.distance_squared(ecef_to_bevy_km(position)) < eye.length_squared())
+    {
+        2
+    } else {
+        1
     }
 }
 
-/// System to draw orbit trails using gizmos
-pub fn draw_orbit_trails_system(
-    trail_query: Query<(&OrbitTrail, &SatelliteColor, &SatelliteFlags), With<Satellite>>,
-    mut gizmos: Gizmos,
+/// Sample at the requested cadence. When memory is constrained, progressively
+/// replace the newest sample until it is far enough from its predecessor to
+/// retain. This keeps the head current and preserves the usual time span.
+fn sample_trail(
+    trail: &mut OrbitTrail,
+    point: TrailPoint,
+    limit: usize,
+    interval: Duration,
+    spacing: Duration,
+    max_gap: Duration,
 ) {
-    for (trail, color, flags) in trail_query.iter() {
-        if !flags.show_trail || trail.history.len() < 2 {
+    let history = &mut trail.history;
+    if let Some(last) = history.back() {
+        let elapsed = point.timestamp - last.timestamp;
+        // Break the line on rewind or a large forward jump (e.g. sleep).
+        if elapsed < Duration::zero() || elapsed > max_gap {
+            history.clear();
+        }
+    }
+
+    if history.len() > limit {
+        // A former tracking target may contain hours of dense history. Keep
+        // only the span a trail at the new spacing could have collected.
+        let span = spacing * (limit - 1) as i32;
+        while history
+            .front()
+            .is_some_and(|p| point.timestamp - p.timestamp > span)
+        {
+            history.pop_front();
+        }
+        if history.len() > limit {
+            let last = history.len() - 1;
+            *history = (0..limit)
+                .map(|i| history[i * last / (limit - 1)])
+                .collect();
+        }
+    }
+    if history.capacity() > limit {
+        history.shrink_to(limit);
+    }
+    if let Some(last) = history.back() {
+        if point.timestamp - last.timestamp < interval {
+            return;
+        }
+        if history.len() >= 2 && last.timestamp - history[history.len() - 2].timestamp < spacing {
+            history.pop_back();
+        }
+    }
+    if history.len() == limit {
+        history.pop_front();
+    }
+    if history.len() == history.capacity() {
+        history.reserve_exact(limit - history.len());
+    }
+    history.push_back(point);
+}
+
+pub fn update_orbit_trails_system(
+    (sim_time, real_time): (Res<SimulationTime>, Res<Time<Real>>),
+    config_bundle: Res<crate::ui::systems::UiConfigBundle>,
+    selected: Res<SelectedSatellite>,
+    cameras: Query<&Transform, With<MainCamera>>,
+    mut trails: TrailQuery<'_, '_>,
+    mut stats: ResMut<TrailStats>,
+    mut commands: Commands,
+) {
+    let camera = cameras.single().ok().map(|t| t.translation);
+    let mut count = 0;
+    let mut weight = 0;
+    let mut tracked = false;
+    for (_, id, flags, pos, _) in &trails {
+        if flags.show_trail {
+            if selected.tracking == Some(id.0) {
+                tracked = true;
+            } else {
+                count += 1;
+                weight += trail_weight(camera, pos.0);
+            }
+        }
+    }
+
+    // Reserve full detail for the tracked satellite. Share the remainder
+    // evenly for storage and by distance for drawing.
+    let config = &config_bundle.trail_cfg;
+    let requested = config.max_points.clamp(2, TRAIL_SEGMENT_BUDGET + 1);
+    let points_left = TRAIL_POINT_BUDGET - usize::from(tracked) * requested;
+    let lines_left = TRAIL_SEGMENT_BUDGET - usize::from(tracked) * (requested - 1);
+    let shared = requested.min((points_left / count.max(1)).max(2));
+    let interval = Duration::milliseconds((config.update_interval_seconds * 1000.).round() as i64);
+    // At 1,000x a normal 125 ms frame covers more than two simulated minutes.
+    // Allow one scaled frame plus any unsampled time, except after a stall.
+    let mut max_gap = Duration::minutes(2);
+    if real_time.delta() < std::time::Duration::from_secs(1) {
+        max_gap = max_gap.max(sim_time.scaled_duration(real_time.delta()) + interval);
+    }
+    // For long histories avoid approximating an entire orbit with a few chords.
+    let spacing =
+        (interval * (requested - 1) as i32 / (shared - 1) as i32).min(Duration::minutes(1));
+    let mut totals = TrailStats::default();
+    let mut remaining = lines_left;
+    for (entity, id, flags, pos, mut trail) in &mut trails {
+        let priority = selected.tracking == Some(id.0);
+        if !flags.show_trail || (!priority && remaining == 0) {
+            totals.reduced |= flags.show_trail;
+            if trail.is_some() {
+                commands.entity(entity).remove::<OrbitTrail>();
+            }
             continue;
         }
 
-        let srgba = color.0.to_srgba();
-        let trail_length = trail.history.len() as f32;
+        let (limit, spacing, draw_limit) = if priority {
+            (requested, interval, requested - 1)
+        } else {
+            // Guarantee one segment per trail while possible. Integer division
+            // rounds down, keeping the sum within budget without a sort.
+            let lines = if count * (shared - 1) <= lines_left {
+                shared - 1
+            } else {
+                1 + lines_left.saturating_sub(count) * trail_weight(camera, pos.0) / weight
+            };
+            remaining -= lines;
+            (shared, spacing, lines)
+        };
 
-        // Draw lines between consecutive trail points
-        for (i, window) in trail.history.windows(2).enumerate() {
-            let point1 = &window[0];
-            let point2 = &window[1];
-
-            // Calculate alpha based on position in trail (newer = more opaque)
-            let alpha = (0.1 + 0.9 * (i as f32 / trail_length.max(1.0))).min(1.0);
-
-            let trail_color = Color::srgba(srgba.red, srgba.green, srgba.blue, alpha);
-
-            // Draw line segment (convert canonical ECEF to Bevy render space)
-            let point1_bevy = ecef_to_bevy_km(point1.position_ecef_km);
-            let point2_bevy = ecef_to_bevy_km(point2.position_ecef_km);
-            gizmos.line(point1_bevy, point2_bevy, trail_color);
+        let mut new_trail = OrbitTrail::default();
+        let buffer = trail.as_deref_mut().unwrap_or(&mut new_trail);
+        let point = TrailPoint {
+            position_ecef_km: pos.0,
+            timestamp: sim_time.current_utc,
+        };
+        sample_trail(buffer, point, limit, interval, spacing, max_gap);
+        let available = buffer.history.len() - 1;
+        buffer.draw_segments = available.min(draw_limit);
+        totals.points += buffer.history.len();
+        totals.segments += buffer.draw_segments;
+        totals.reduced |= limit < config.max_points || available > draw_limit;
+        if trail.is_none() {
+            commands.entity(entity).insert(new_trail);
         }
+    }
+    stats.set_if_neq(totals);
+}
+
+pub fn draw_orbit_trails_system(
+    trails: Query<(&OrbitTrail, &SatelliteColor), With<Satellite>>,
+    mut gizmos: Gizmos,
+) {
+    for (trail, color) in &trails {
+        if trail.draw_segments == 0 {
+            continue;
+        }
+
+        // A strip shares adjacent endpoints. Convert color only once per orbit.
+        let linear = LinearRgba::from(color.0);
+        gizmos.linestrip_gradient((0..=trail.draw_segments).map(|step| {
+            // Include both endpoints even when the stride isn't integral.
+            let index = step * (trail.history.len() - 1) / trail.draw_segments;
+            let position = ecef_to_bevy_km(trail.history[index].position_ecef_km);
+            let alpha = 0.1 + 0.9 * step as f32 / trail.draw_segments as f32;
+            (position, linear.with_alpha(alpha))
+        }));
     }
 }
 
@@ -366,13 +464,191 @@ mod tests {
     use super::*;
     use crate::tle::TleData;
     use crate::ui::UiConfigBundle;
-    use chrono::Duration;
+
+    #[test]
+    fn compressed_history_keeps_both_ends_and_breaks_on_large_time_jumps() {
+        let point = |second| TrailPoint {
+            timestamp: chrono::DateTime::UNIX_EPOCH + Duration::seconds(second),
+            position_ecef_km: DVec3::X * second as f64,
+        };
+        let mut trail = OrbitTrail::default();
+        let interval = Duration::seconds(1);
+        let max_gap = Duration::minutes(2);
+        for second in 0..=31 {
+            sample_trail(
+                &mut trail,
+                point(second),
+                5,
+                interval,
+                Duration::seconds(5),
+                max_gap,
+            );
+        }
+        // Four intervals plus a moving head keep the visible span close to
+        // twenty seconds even after the ring has wrapped around.
+        assert_eq!(trail.history.len(), 5);
+        assert_eq!(trail.history[0].timestamp, point(15).timestamp);
+        assert_eq!(trail.history[4].timestamp, point(31).timestamp);
+        sample_trail(
+            &mut trail,
+            point(31),
+            3,
+            interval,
+            Duration::seconds(10),
+            max_gap,
+        );
+        assert_eq!(trail.history.len(), 3);
+        assert_eq!(trail.history[0].timestamp, point(15).timestamp);
+        assert_eq!(trail.history[2].timestamp, point(31).timestamp);
+        assert!(trail.history.capacity() <= 3);
+        sample_trail(
+            &mut trail,
+            point(3600),
+            3,
+            interval,
+            Duration::seconds(10),
+            max_gap,
+        );
+        assert_eq!(trail.history.len(), 1);
+        assert_eq!(trail.history[0].timestamp, point(3600).timestamp);
+    }
+
+    #[test]
+    fn accelerated_frames_keep_trails_but_stalls_and_clock_jumps_break_them() {
+        use bevy::time::{TimePlugin, TimeUpdateStrategy};
+        use std::time::Duration as RealDuration;
+
+        let mut app = App::new();
+        let frame = RealDuration::from_millis(125);
+        app.add_plugins((TimePlugin, crate::orbital::OrbitalPlugin))
+            .insert_resource(TimeUpdateStrategy::ManualDuration(frame))
+            .insert_resource(SimulationTime {
+                current_utc: chrono::DateTime::UNIX_EPOCH,
+                time_scale: 1000.0,
+            })
+            .init_resource::<UiConfigBundle>()
+            .init_resource::<TrailStats>()
+            .init_resource::<SelectedSatellite>()
+            .add_systems(Update, update_orbit_trails_system);
+        app.world_mut().resource_mut::<SelectedSatellite>().tracking = Some(1);
+        app.world_mut().spawn((
+            Satellite,
+            NoradId(1),
+            SatelliteFlags {
+                show_trail: true,
+                ..default()
+            },
+            WorldEcefKm(DVec3::X * 6800.),
+        ));
+        app.update();
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<TrailStats>().segments, 2);
+
+        app.world_mut().resource_mut::<SimulationTime>().current_utc += Duration::hours(1);
+        app.update();
+        assert_eq!(app.world().resource::<TrailStats>().segments, 0);
+        app.update();
+        assert_eq!(app.world().resource::<TrailStats>().segments, 1);
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(RealDuration::from_secs(
+            5,
+        )));
+        app.update();
+        assert_eq!(app.world().resource::<TrailStats>().segments, 0);
+    }
+
+    #[test]
+    fn all_trails_respects_budgets_prioritizes_tracking_and_frees_disabled_buffers() {
+        let mut app = App::new();
+        app.init_resource::<SimulationTime>()
+            .init_resource::<Time<Real>>()
+            .init_resource::<UiConfigBundle>()
+            .init_resource::<TrailStats>()
+            .init_resource::<SelectedSatellite>()
+            .add_systems(Update, update_orbit_trails_system);
+        let world = app.world_mut();
+        world.resource_mut::<UiConfigBundle>().trail_cfg.max_points = 10_000;
+        world.resource_mut::<SelectedSatellite>().tracking = Some(1);
+        world.spawn((MainCamera, Transform::from_xyz(0.0, 0.0, 25_000.0)));
+        let ids: Vec<_> = (1..=11_160)
+            .map(|id| {
+                let distance = if id % 2 == 0 { 6800.0 } else { -6800.0 };
+                world
+                    .spawn((
+                        Satellite,
+                        NoradId(id),
+                        SatelliteFlags {
+                            show_trail: true,
+                            ..default()
+                        },
+                        WorldEcefKm(DVec3::X * distance),
+                    ))
+                    .id()
+            })
+            .collect();
+        for _ in 0..60 {
+            app.world_mut().resource_mut::<SimulationTime>().current_utc += Duration::minutes(1);
+            app.update();
+        }
+
+        let world = app.world_mut();
+        let tracked = world.get::<OrbitTrail>(ids[0]).unwrap();
+        let near = world.get::<OrbitTrail>(ids[1]).unwrap();
+        let far = world.get::<OrbitTrail>(ids[2]).unwrap();
+        assert_eq!(tracked.history.len(), 60);
+        assert_eq!(tracked.draw_segments, 59);
+        assert!(tracked.history.len() > near.history.len());
+        assert!(near.draw_segments > far.draw_segments);
+        assert!(far.draw_segments > 0);
+        let mut capacity = 0;
+        let mut segments = 0;
+        for trail in world.query::<&OrbitTrail>().iter(world) {
+            capacity += trail.history.capacity();
+            segments += trail.draw_segments;
+        }
+        let stats = world.resource::<TrailStats>();
+        assert!(stats.reduced);
+        assert_eq!(stats.segments, segments);
+        assert!(stats.points <= capacity);
+        assert!(capacity <= TRAIL_POINT_BUDGET);
+        assert!(segments <= TRAIL_SEGMENT_BUDGET);
+
+        // Switch away from a full 10,000-point history. The former target
+        // should cover only the most recent minute per remaining interval.
+        let now = world.resource::<SimulationTime>().current_utc;
+        world.get_mut::<OrbitTrail>(ids[0]).unwrap().history = (0..10_000)
+            .rev()
+            .map(|i| TrailPoint {
+                timestamp: now - Duration::seconds(2 * i),
+                position_ecef_km: DVec3::X * 6800.,
+            })
+            .collect();
+        world.resource_mut::<SelectedSatellite>().tracking = Some(2);
+        app.update();
+        let world = app.world_mut();
+        let history = &world.get::<OrbitTrail>(ids[0]).unwrap().history;
+        assert_eq!(history.len(), (TRAIL_POINT_BUDGET - 10_000) / 11_159);
+        for (i, point) in history.iter().rev().enumerate() {
+            assert_eq!(point.timestamp, now - Duration::minutes(i as i64));
+        }
+
+        for mut flags in world.query::<&mut SatelliteFlags>().iter_mut(world) {
+            flags.show_trail = false;
+        }
+        app.update();
+        let world = app.world_mut();
+        assert_eq!(world.query::<&OrbitTrail>().iter(world).count(), 0);
+        assert!(!world.resource::<TrailStats>().reduced);
+    }
 
     #[test]
     fn rewind_restarts_trail_at_the_current_position() {
         let mut app = App::new();
         app.init_resource::<SimulationTime>()
+            .init_resource::<Time<Real>>()
             .init_resource::<UiConfigBundle>()
+            .init_resource::<TrailStats>()
+            .init_resource::<SelectedSatellite>()
             .add_systems(Update, update_orbit_trails_system);
         let now = app.world().resource::<SimulationTime>().current_utc;
         let position = DVec3::X * 6800.0;
@@ -380,16 +656,19 @@ mod tests {
             .world_mut()
             .spawn((
                 Satellite,
+                NoradId(1),
                 SatelliteFlags {
                     show_trail: true,
                     ..default()
                 },
                 WorldEcefKm(position),
                 OrbitTrail {
-                    history: vec![TrailPoint {
+                    history: [TrailPoint {
                         position_ecef_km: DVec3::Y * 6800.0,
                         timestamp: now + Duration::hours(3),
-                    }],
+                    }]
+                    .into(),
+                    ..default()
                 },
             ))
             .id();
@@ -426,7 +705,10 @@ mod tests {
 
         let mut app = App::new();
         app.init_resource::<Dut1>()
+            .init_resource::<Time<Real>>()
             .init_resource::<UiConfigBundle>()
+            .init_resource::<TrailStats>()
+            .init_resource::<SelectedSatellite>()
             .init_resource::<GroupMaterialCache>()
             .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<StandardMaterial>>()

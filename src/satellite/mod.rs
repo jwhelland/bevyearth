@@ -12,7 +12,7 @@ pub mod systems;
 pub use components::{Satellite, SatelliteColor};
 pub use resources::{
     ColorHueCounter, GroupMaterialCache, NoradIndex, OrbitTrailConfig, SatelliteRenderConfig,
-    SelectedSatellite,
+    SelectedSatellite, TrailStats,
 };
 pub use systems::{
     draw_orbit_trails_system, init_satellite_render_assets, materialize_satellite_entities_system,
@@ -26,6 +26,7 @@ pub struct SatellitePlugin;
 impl Plugin for SatellitePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SelectedSatellite>()
+            .init_resource::<TrailStats>()
             .init_resource::<GroupMaterialCache>()
             .init_resource::<NoradIndex>()
             .init_resource::<ColorHueCounter>()
